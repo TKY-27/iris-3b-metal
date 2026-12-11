@@ -1,137 +1,70 @@
-# Benchmarks
+# Benchmarks & Optimization Records
 
-The [October 19 independent audit](optimization-2026-10-18.md#independent-release-audit--2026-10-19)
-records v0.6.0's real-text Turbo comparisons and fixed-input exactness checks.
-The separate [v0.5.0 measurements](release-0.5.0.md) cover Original 10/20 steps,
-official BF16 Turbo and a rejected FP16 candidate. Their timing conditions
-differ; do not pool the sessions. The records below retain the October 11
-Original comparisons.
+This directory holds the reproducible benchmark summaries, raw JSON/log artifacts, evaluation prompt split (`prompts.json`), and historical records of rejected optimization candidates so dead-end experiments are not repeated.
 
-Release measurements of Python engine 0.3.0, taken on 2026-10-11. The
-repository and macOS app release tag is `v0.4.0`; the engine remained
-separately versioned. The engine code is the same in every comparison run
-(commits `c649d8a` and `f4e83f2`, which differ only in tests and CI). The raw reports and logs are in
-[`results/2026-10-11/`](results/2026-10-11/); `scripts/plot_benchmarks.py`
-turns them into `summary.json` and the charts in the README, and
-`results/2026-10-11/commands.sh` records the commands.
+## Benchmark Sessions (Do Not Pool Across Sessions)
 
-## Machine and conditions
+Each session below ran under distinct background GPU and system swap conditions on the same M5 MacBook Pro (`Mac17,2`, 10-core CPU/GPU, 24 GiB unified memory, macOS 27.0.1, Python 3.14.8, PyTorch 2.14.1, Transformers 5.19.0, AC power, Low Power Mode off) and must only be compared within its own paired/interleaved blocks:
 
-| | |
-|---|---|
-| Computer | MacBook Pro (Mac17,2), Apple M5: 10-core CPU (4P + 6E), 10-core GPU, 24 GB |
-| System | macOS 27.0.1 (26A434), AC power, Low Power Mode off, no thermal or performance warning recorded by `pmset -g therm` |
-| Software | Python 3.14.8, PyTorch 2.14.1 (MPS), Transformers 5.19.0; MLX 0.32.3 for iris3b-mlx-optimized |
-| Weights | `speridlabs/iris-3b` @ `7445443`, `Qwen/Qwen3-VL-4B-Instruct` @ `ebb281e`, already downloaded; file cache not purged |
+1. **[v0.6.0 Exactness-First Optimization & Independent Audit (`optimization-2026-10-18.md`)](./optimization-2026-10-18.md):** Fused bit-identical Metal RMSNorm/modulation, PiT BF16 norm-operand, and residual tails for official BF16 Turbo (`12.52 s → 9.81 s` repeated, `18.30 s → 14.05 s` changed prompt with real Qwen text encoding), lazy CLI imports (`654 ms → 77 ms` `--help`), and gallery scroll-gutter layout stabilization.
+2. **[v0.5.0 Release Measurements & Quality Gate (`release-0.5.0.md`)](./release-0.5.0.md):** Raw records (`results/2026-10-14-release/`) for Original 10/20-step, official BF16 Turbo (`12.07 s` warm), and the faster mixed-precision FP16 Turbo candidate (`7.63 s` warm) rejected due to a reproducible storefront typography regression (`BREAD` → `BRIEAD`).
+3. **v0.3.0 / v0.4.0 Original Baseline (below, `results/2026-10-11/`):** Prompt-to-image timings and same-fixture cross-implementation denoising comparisons against `iris3b-mlx-optimized` and upstream PyTorch BF16 autocast.
 
-**Background load.** No other compute workload ran and no process was
-terminated, but the Claude desktop app, which drove this session, and the
-window server used about 40% of the GPU's time between them throughout
-(`results/2026-10-11/gpu-load.log`, per process every minute; the benchmark
-process itself had about 55%). Every implementation ran under that same load,
-interleaved, so the comparisons are like for like. On a quiet GPU the engine
-is faster: the first runs of the day, with 3% background utilization, took
-39 s for 10 steps, 3.9 s per step (`results/2026-10-11/early/`), against
-4.6 s per step below. iris3b-mlx-optimized ran at the same speed as on
-2026-10-10 (86–89 s for 10 steps then), so its numbers seem less affected.
+Pinned checkpoints across sessions: Original `speridlabs/iris-3b` @ `7445443` (SHA-256 `a90e1f4c197bac8491f82078def68884b6a3527ea7fc97a693e3e367372aa80f`), Official Turbo @ `adc05b9` (SHA-256 `7148dbba3117567e34c86fadaae6e10325feb2c0ff3f43fe4938c15c75b356e1`), and `Qwen/Qwen3-VL-4B-Instruct` @ `ebb281e`.
 
-## 1. Generation from a prompt
+## October 11 Original Baseline (`results/2026-10-11/`)
 
-`scripts/benchmark.py --size 1024x1024 --steps {10,20} --repeats 3 --profile`,
-three fresh processes per step count, alternating 10 and 20 steps. Seed 0,
-guidance 3 over the whole schedule, DPM-Solver++ (2nd order), flow shift 4,
-empty negative prompt, FP16 trunk and attention. Medians over the three
-processes, range in brackets:
+Measured on commits `c649d8a` / `f4e83f2` with ~40% background GPU utilization logged in `results/2026-10-11/gpu-load.log` (quiet-GPU early runs in `results/2026-10-11/early/` took `39 s` at 10 steps).
 
-| Seconds | 10 steps | 20 steps |
-|---|---:|---:|
-| Importing PyTorch and the engine | 0.7 [0.7–0.7] | 0.7 [0.7–0.7] |
-| Tokenizer and text-encoder setup | 1.4 [1.3–1.6] | 1.4 [1.3–1.4] |
-| Text encoding, prompt and negative prompt | 2.1 [1.9–2.7] | 2.1 [2.0–2.1] |
-| Model load | 6.1 [5.8–6.1] | 6.1 [5.8–6.2] |
-| First image, kernels compiled on the way | 45.3 [43.0–46.1] | 89.8 [89.7–91.5] |
+### 1. Prompt-to-Image Breakdown (`scripts/benchmark.py`, `1024 × 1024`, CFG 3, DPM-Solver++ 2nd order)
+
+Medians across 3 fresh alternating processes (`[min–max]`):
+
+| Stage (seconds) | 10 Steps | 20 Steps |
+| --- | ---: | ---: |
+| Python/PyTorch imports | 0.7 [0.7–0.7] | 0.7 [0.7–0.7] |
+| Tokenizer & text-encoder setup | 1.4 [1.3–1.6] | 1.4 [1.3–1.4] |
+| Streamed Qwen3-VL-4B encoding (pos + neg) | 2.1 [1.9–2.7] | 2.1 [2.0–2.1] |
+| DiT load (12 GB FP32 → GPU mixed precision) | 6.1 [5.8–6.1] | 6.1 [5.8–6.2] |
+| First image denoising (includes shader compile) | 45.3 [43.0–46.1] | 89.8 [89.7–91.5] |
 | **Launch to first image** | **55.5** [54.2–55.8] | **100.2** [99.6–101.9] |
-| **Next image, prompt cached** | **44.9** [43.1–45.3] | **90.5** [90.1–91.3] |
-| Next image, new prompt | 48.4 [47.3–48.8] | 94.9 [94.4–95.1] |
-| Peak memory of the process, GiB | 10.0 | 10.0 |
+| **Warm request, cached prompt** | **44.9** [43.1–45.3] | **90.5** [90.1–91.3] |
+| Warm request, uncached prompt | 48.4 [47.3–48.8] | 94.9 [94.4–95.1] |
+| Peak process physical footprint (`proc_pid_rusage`) | 10.0 GiB | 10.0 GiB |
 
-- *Text encoding* streams Qwen3-VL-4B through the GPU one layer at a time.
-- *Model load* reads the 12 GB FP32 checkpoint and converts it on the GPU.
-- An image request runs from the prompt to a ready `PIL.Image` (a CPU copy,
-  so the GPU work has finished). Each sampling step evaluates the model on a
-  batch of two (guidance): 4.6 s per step in the median, 4.7–4.8 s for the
-  first step. Turning the result into an image takes 4 ms.
-- *Peak memory* is the peak physical footprint of the process
-  (`proc_pid_rusage`; what Activity Monitor calls Memory), including Metal
-  allocations; 6.5 GiB of it are the weights.
+100-step single-process reference: `454 s` first generation, `457.5 s` warm cached, `464.9 s` launch-to-first-image, `10.0 GiB` peak.
 
-**100 steps**, one process: first image 454 s, next image 457 s, launch to
-first image 465 s, peak 10.0 GiB.
+### 2. Same-Input Cross-Implementation Denoising (`scripts/denoise_fixture.py`)
 
-## 2. Same inputs, other implementations
+Warm denoising only (shared Qwen3-VL states and `default_rng(42)` noise at `1024 × 1024`, two interleaved reverse-order rounds):
 
-Every implementation denoises the same fixture: the Qwen3-VL text states that
-iris3b-mlx-optimized computes for its prompt 0, and NumPy `default_rng(42)`
-noise, at 1024 × 1024 with guidance 3 over the whole schedule, flow shift 4
-and the second-order DPM-Solver++. Each step costs two model evaluations in
-all of them. Times are warm requests (model loaded, kernels compiled),
-including per-request preparation and excluding text encoding and model load;
-memory is the peak physical footprint of the process from `/usr/bin/time -l`.
-Two rounds, the second in reverse order; median, range in brackets, and the
-number of warm requests:
+| Implementation | Version / Recipe | 10 Steps (s) | 20 Steps (s) | Peak Memory | 10-Step NRMSE / PSNR / LPIPS vs. FP32 |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Iris-3B Metal** | FP16 trunk, BF16 adapter/PiT, FP32 norms/residual | **42.1** [38.6–45.2] | **92.8** [91.2–94.4] | **10.0 GiB** | 3.50% / 37.9 dB / 0.012 |
+| `iris3b-mlx-optimized` (speed) | `b06bbe4` (BF16 MLP, FP32 attention/norms) | 83.6 [83.6–83.9] | 168.9 [167.4–170.4] | 11.4 GiB | 0.64% / 52.7 dB / 0.0006 |
+| `iris3b-mlx-optimized` (memory) | `b06bbe4` (`--quantization q8-bf16-fit`) | 84.0 [83.6–84.3] | 168.6 [168.3–168.9] | 10.1 GiB | 0.79% / 50.9 dB / 0.0008 |
+| Upstream PyTorch | `a8d1523` (FP32 master under BF16 autocast) | 69.2 [66.4–72.0] | 135.2 [135.1–135.3] | 17.9 GiB | 5.87% / 33.4 dB / 0.032 |
 
-| 1024 × 1024 | 10 steps, s | 20 steps, s | Peak memory, GiB |
-|---|---:|---:|---:|
-| **This engine** | **42.1** [38.6–45.2], 4 | **92.8** [91.2–94.4], 2 | **10.0** |
-| iris3b-mlx-optimized, speed preset | 83.6 [83.6–83.9], 4 | 168.9 [167.4–170.4], 2 | 11.4 |
-| iris3b-mlx-optimized, memory preset | 84.0 [83.6–84.3], 4 | 168.6 [168.3–168.9], 2 | 10.1 |
-| Upstream PyTorch, BF16 autocast | 69.2 [66.4–72.0], 2 | 135.2 [135.1–135.3], 2 | 17.9 |
+*(Note: Upstream default Mac FP32 required ~20 GiB and swapped heavily on 24 GiB RAM—346 s at 10 steps and 2940 s at 100 steps in an isolated run—so it is not used as a controlled speedup denominator.)*
 
-| Implementation | Version | How it ran |
-|---|---|---|
-| This engine | this repository | `scripts/denoise_fixture.py FIXTURE --steps N` |
-| [iris3b-mlx-optimized](https://github.com/octaviusp/iris3b-mlx-optimized), speed preset | `b06bbe4` | `bin/iris-mlx --action sample --backend mlx-optimized --dtype bfloat16 --precision-policy mlp --execution fused --eval-every 4 --attention-dtype reference --tf32`: BF16 MLP weights, everything else FP32 |
-| iris3b-mlx-optimized, memory preset | `b06bbe4` | the same with `--quantization q8-bf16-fit`: 8-bit MLP weights |
-| [Upstream PyTorch](https://github.com/speridlabs/iris-3b), BF16 autocast | `a8d1523` | `scripts/denoise_fixture.py FIXTURE --reference autocast`: FP32 weights under BF16 autocast, the recipe upstream's `scripts/sample.py` uses on CUDA (on a Mac that script runs in FP32, see below) |
+## Summary of Rejected & Deferred Optimization Candidates
 
-**Distance from FP32.** After 10 steps, against the upstream code run in
-FP32 on the same fixture (relative RMS error and PSNR of the final pixels,
-LPIPS with AlexNet):
+The candidates below were implemented, measured, and rejected so production preserves numerical and visual integrity (additional v0.6.0 micro-experiments are listed in [`optimization-2026-10-18.md`](./optimization-2026-10-18.md#rejected-inconclusive-or-deferred)):
 
-| 10 steps vs upstream FP32 | NRMSE | PSNR | LPIPS |
-|---|---:|---:|---:|
-| This engine | 3.50% | 37.9 dB | 0.012 |
-| iris3b-mlx-optimized, speed preset | 0.64% | 52.7 dB | 0.0006 |
-| iris3b-mlx-optimized, memory preset | 0.79% | 50.9 dB | 0.0008 |
-| Upstream PyTorch, BF16 autocast | 5.87% | 33.4 dB | 0.032 |
+| Candidate | Outcome & Reason for Rejection |
+| --- | --- |
+| **Mixed-precision FP16 Metal forward for Turbo** | Reduced warm 4-step time (`12.16 s → 7.63 s`) and peak memory (`10.02 → 7.92 GiB`) with closer mean LPIPS to FP32 (`0.0325` vs. `0.0785`), but misspelled `FRESH BREAD` as `FRESH BRIEAD` on storefront seed 1 (FP32 attention doubled time to ~13.9 s without fixing spelling). Restored official BF16 recipe ([details](./release-0.5.0.md#quality-review)). |
+| **CFG difference reuse & CFG interval `(0, 0.95)`** | Skipped unconditional branches on 3–8 steps, but caused critical typography regressions on `sign-bread` seed 1 (`BIREAD` extra glyph and duplicate garbled signage). Rejected and removed from runtime. |
+| **Middle-block shadow activation reuse (blocks 2–21)** | Fresh-shadow diagnostics across thresholds `.01 / .03 / .05` yielded `0` eligible cache hits at 10 and 20 steps (reconstruction relative error `0.056–0.536`). Removed. |
+| **Exact 65,536-entry BF16 GELU lookup table (128 KiB)** | Bitwise-identical across all 65,536 BF16 patterns (including `±0`, subnormals, `±Inf`, `NaN`) and 24 PiT rollout checks, but paired AB/BA medians were neutral/slightly negative (`-0.22 s` at 10 steps, `-0.59 s` at 20 steps) within thermal noise. Reverted. |
+| **Fixed 64 / 128 / 256 token adapter buckets** | Cut standalone B2 text-adapter median (`163 ms → 38 ms`), but failed the `rtol=1e-2, atol=1e-2` native `1024²` velocity gate (`max diff 0.047–0.063`). Reverted; full-length adapted conditioning cache retained instead (`192 ms → 0.37 ms` on cache hit). |
+| **Asynchronous / byte-windowed DiT tensor loading** | Increased 3-process median load time (`6.87 s → 7.52 s` per-tensor events; `6.84 s → 7.10 s` byte-windowed). Reverted to synchronous CPU→MPS FP32 transfer followed by GPU cast. |
+| **Uncached Qwen system-prefix KV cache (~4.65 MiB)** | Deferred: layer compute totals only `0.16–0.19 s` per uncached prompt while weight streaming/transfer accounts for `1.37–2.55 s`. Single-layer nonblocking MPS streaming and local immutable Hub snapshot resolution (`0.98 ms → 0.29 ms`) were retained. |
+| **Native `F.rms_norm` replacement** | Faster on isolated shapes, but altered BF16 rounding (max abs diff up to `0.022`). Rejected at the numerical gate; v0.6.0 instead fuses only the elementwise tail while keeping PyTorch's exact `rsqrt(mean(x²) + eps)` reduction. |
 
-iris3b-mlx-optimized keeps attention, norms and most linear layers in FP32,
-which is why it stays much closer to FP32 and why it is slower; this engine
-runs the transformer trunk in FP16 and is closer to FP32 than the upstream
-BF16 recipe. These are distances from one reference trajectory, not image
-quality, and a diffusion trajectory amplifies them differently per prompt;
-the README's [Image quality](../README.md#image-quality) section compares
-complete 100-step generations over eight prompts. Repeated fixture runs
-produced bitwise-identical denoised outputs.
+## Reproducing Benchmarks
 
-**Upstream in FP32**, the default when the upstream code runs on a Mac, was
-not rerun in this campaign: at 1024 × 1024 it needs about 20 GiB and swaps
-heavily on a 24 GB Mac. Separate single measurements on 2026-10-10 with the
-same fixture took 346 s for 10 steps and 2940 s for 100. They are not a
-controlled or representative speedup baseline; memory pressure and swapping
-contributed to the long times.
-
-**Published numbers.** iris3b-mlx-optimized reports 38.4 s (speed preset)
-and 38.8 s (memory preset) for 10 steps on an M5 Pro with 48 GB. That is a
-different, larger GPU, and its numbers cannot be compared with these.
-
-**Earlier 100-step comparison.** On 2026-10-11, before the release, the same
-fixture was denoised at 100 steps, with uncontrolled background load: this
-engine 387–414 s at 10.6 GiB; iris3b-mlx-optimized 844–852 s at 11.4 GiB
-(speed) and 842–864 s at 10.0 GiB (memory), interleaved, two runs each;
-upstream BF16 autocast 919 s at 18.4 GiB (one run).
-
-## Reproducing
+Ensure the GPU is idle (`ioreg -r -d 1 -w 0 -c IOAccelerator | grep "Device Utilization"`) and the system is not swapping before timing:
 
 ```bash
 pip install -e ".[dev]"
@@ -139,15 +72,5 @@ python scripts/benchmark.py --size 1024x1024 --steps 20 --repeats 3 --profile --
 python scripts/denoise_fixture.py fixture.npz --steps 20 --repeats 2
 python scripts/denoise_fixture.py fixture.npz --steps 20 --repeats 2 --reference autocast
 python scripts/plot_benchmarks.py benchmarks/results/2026-10-11 --assets assets/benchmarks
+python scripts/plot_release_benchmarks.py benchmarks/results/2026-10-14-release
 ```
-
-`fixture.npz` holds `y` (`[2, 300, 12, 2560]` Qwen3-VL states, unconditional
-row first), `mask` (`[2, 300]`) and `noise` (`[1, 3, 1024, 1024]`). The one
-used here (86 MB) is not in the repository; `commands.sh` shows how it is
-built from iris3b-mlx-optimized's conditioning. Before timing anything, check
-that the GPU is idle and the Mac is not swapping (see
-[CONTRIBUTING.md](../CONTRIBUTING.md)).
-
-[`startup-validation-2026-10-11.md`](startup-validation-2026-10-11.md)
-records the text-encoder and conditioning-cache work, with its rejected
-experiments.
