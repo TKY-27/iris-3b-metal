@@ -11,7 +11,13 @@ from torch import nn
 
 from iris3b.nn.attention import scaled_dot_product
 from iris3b.nn.mlp import SwiGLU, autocast_operand
-from iris3b.nn.modulation import ModulationBuilder, gated_norm_residual, norm_modulate
+from iris3b.nn.modulation import (
+    ModulationBuilder,
+    gated_attn_transpose_,
+    gated_norm_residual,
+    norm_modulate_operand,
+    qk_norm_rope_operand,
+)
 from iris3b.nn.norms import RMSNorm
 from iris3b.nn.rope import apply_rope
 from iris3b.registry import BLOCKS
@@ -95,6 +101,9 @@ class SingleStreamBlock(nn.Module):
         rope_img: torch.Tensor,
         rope_txt: torch.Tensor | None = None,
         shared_modulation: dict[nn.Linear, torch.Tensor] | None = None,
+        *,
+        rope_joint: torch.Tensor | None = None,
+        inplace: bool = False,
     ) -> torch.Tensor:
         """``tokens``: [B, T + L, D], text rows first. Returns them updated, or
         only the image rows when ``text_out`` is False."""
@@ -106,38 +115,103 @@ class SingleStreamBlock(nn.Module):
         )
         (s1, c1, g1, s2, c2, g2) = mods.chunk(6, dim=-1)
 
-        modulated = norm_modulate(self.norm1, tokens, s1, c1)
-        h = autocast_operand(modulated)
-        if self.qkv is not None:
-            q, k, v = self.qkv(h).reshape(batch, n_tokens, 3, self.num_heads, self.head_dim).unbind(2)
-        else:
-            q = self.q_proj(h).reshape(batch, n_tokens, self.num_heads, self.head_dim)
-            k = self.k_proj(h).reshape(batch, n_tokens, self.num_kv_heads, self.head_dim)
-            v = self.v_proj(h).reshape(batch, n_tokens, self.num_kv_heads, self.head_dim)
-        q, k = self.q_norm(q), self.k_norm(k)
-        if rope_txt is not None and not torch.is_grad_enabled():
-            q, k = apply_rope(q, k, torch.cat([rope_txt, rope_img]))  # one pass, same values
-        else:
-            qx, kx = apply_rope(q[:, n_txt:], k[:, n_txt:], rope_img)
-            qy, ky = q[:, :n_txt], k[:, :n_txt]
-            if rope_txt is not None:
-                qy, ky = apply_rope(qy, ky, rope_txt)
-            q, k = torch.cat([qy, qx], dim=1), torch.cat([ky, kx], dim=1)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-        attn = scaled_dot_product(
-            q,
-            k,
-            v,
-            backend=self.backend,
-            enable_gqa=self.num_kv_heads != self.num_heads,
-        )
-        attn = attn.transpose(1, 2).reshape(batch, n_tokens, dim)
+        h = norm_modulate_operand(self.norm1, tokens, s1, c1, operand=autocast_operand)
+        if rope_joint is None and rope_txt is not None and not torch.is_grad_enabled():
+            rope_joint = torch.cat([rope_txt, rope_img])
+
+        attn_out = None
+        image_q_only = False
+        if (
+            self.qkv is None
+            and rope_joint is not None
+            and not torch.is_grad_enabled()
+            and h.device.type == "mps"
+            and h.dtype == torch.bfloat16
+        ):
+            if not self.text_out:
+                q_in = h[:, n_txt:]
+                q_raw = self.q_proj(q_in)
+                q = qk_norm_rope_operand(
+                    q_raw,
+                    self.q_norm,
+                    rope_joint,
+                    self.num_heads,
+                    self.head_dim,
+                    cis_offset=n_txt,
+                    inplace=True,
+                )
+                image_q_only = q is not None
+            else:
+                q_raw = self.q_proj(h)
+                q = qk_norm_rope_operand(
+                    q_raw, self.q_norm, rope_joint, self.num_heads, self.head_dim, inplace=True
+                )
+            if q is not None:
+                k_raw = self.k_proj(h)
+                k = qk_norm_rope_operand(
+                    k_raw, self.k_norm, rope_joint, self.num_kv_heads, self.head_dim, inplace=True
+                )
+                if k is not None:
+                    v = self.v_proj(h).view(batch, n_tokens, self.num_kv_heads, self.head_dim)
+                    attn_out = scaled_dot_product(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        backend=self.backend,
+                        enable_gqa=self.num_kv_heads != self.num_heads,
+                    )
+
+        if attn_out is None:
+            if self.qkv is not None:
+                q, k, v = self.qkv(h).reshape(batch, n_tokens, 3, self.num_heads, self.head_dim).unbind(2)
+            else:
+                q = self.q_proj(h).reshape(batch, n_tokens, self.num_heads, self.head_dim)
+                k = self.k_proj(h).reshape(batch, n_tokens, self.num_kv_heads, self.head_dim)
+                v = self.v_proj(h).reshape(batch, n_tokens, self.num_kv_heads, self.head_dim)
+            q, k = self.q_norm(q), self.k_norm(k)
+            if rope_joint is not None:
+                q, k = apply_rope(q, k, rope_joint)  # one pass, same values
+            else:
+                qx, kx = apply_rope(q[:, n_txt:], k[:, n_txt:], rope_img)
+                qy, ky = q[:, :n_txt], k[:, :n_txt]
+                if rope_txt is not None:
+                    qy, ky = apply_rope(qy, ky, rope_txt)
+                q, k = torch.cat([qy, qx], dim=1), torch.cat([ky, kx], dim=1)
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            attn_out = scaled_dot_product(
+                q,
+                k,
+                v,
+                backend=self.backend,
+                enable_gqa=self.num_kv_heads != self.num_heads,
+            )
+
+        token_offset = 0
         if not self.text_out:
             # text still supplied keys and values to the attention above; from
             # here on only the image rows are computed
-            attn, h, tokens = attn[:, n_txt:], modulated[:, n_txt:], tokens[:, n_txt:]
+            h = h[:, n_txt:]
+            tokens = tokens[:, n_txt:] if batch == 1 else tokens[:, n_txt:].contiguous()
+            if not image_q_only:
+                token_offset = n_txt
+
         if self.attn_gate is not None:
-            attn = attn * torch.sigmoid(self.attn_gate(h))
-        tokens = gated_norm_residual(tokens, g1, self.attn_post_norm, self.attn_proj(attn))
-        mlp = self.mlp(norm_modulate(self.norm2, tokens, s2, c2))
-        return gated_norm_residual(tokens, g2, self.mlp_post_norm, mlp)
+            gate_logits = self.attn_gate(h)
+            attn = gated_attn_transpose_(gate_logits, attn_out, token_offset=token_offset)
+            if attn is None:
+                n_out = h.shape[1]
+                attn = (
+                    attn_out[:, :, token_offset : token_offset + n_out]
+                    .transpose(1, 2)
+                    .reshape(batch, n_out, dim)
+                )
+                attn = attn * torch.sigmoid(gate_logits)
+        else:
+            n_out = h.shape[1]
+            attn = (
+                attn_out[:, :, token_offset : token_offset + n_out].transpose(1, 2).reshape(batch, n_out, dim)
+            )
+
+        tokens = gated_norm_residual(tokens, g1, self.attn_post_norm, self.attn_proj(attn), inplace=inplace)
+        mlp = self.mlp(norm_modulate_operand(self.norm2, tokens, s2, c2, operand=autocast_operand))
+        return gated_norm_residual(tokens, g2, self.mlp_post_norm, mlp, inplace=not torch.is_grad_enabled())

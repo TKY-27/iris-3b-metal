@@ -1,14 +1,18 @@
 """Fused Metal kernels for the transformer trunk, with PyTorch references.
 
-- ``qk_norm_rope``: per-head RMSNorm + RoPE + ``[B, N, H, D] -> [B, H, N, D]``
+- ``qk_norm_rope`` / ``qk_norm_rope_cis``: per-head RMSNorm + RoPE + layout
+  (``[B, H, N, D]`` or token-major ``[B, N, H, D]``, in-place when eligible)
   for one query or key projection.
-- ``rms_norm_modulate``: RMSNorm + adaLN modulation + downcast, the input of
-  every attention and MLP branch.
-- ``gated_residual_rms_norm_``: sandwich post-norm + adaLN gate + residual add,
-  in place on the FP32 residual stream.
+- ``rms_norm_modulate``: single-pass register-cached RMSNorm + adaLN modulation
+  + downcast, the input of every attention and MLP branch.
+- ``gated_residual_rms_norm_``: single-pass register-cached sandwich post-norm +
+  adaLN gate + residual add, in place on the FP32 residual stream.
+- ``pixel_embed_norm``: fused ``PixelEmbedder`` (projection + 2D sincos pos +
+  patchify) and first ``pixel_rms_norm`` in one pass.
 - ``pixel_mlp_``: the per-pixel half of a pixel-transformer block (both
-  modulated residual adds, RMSNorm and the 16 -> 64 -> 16 GELU MLP) plus the
-  RMSNorm that feeds the next block, one thread per pixel.
+  modulated residual adds, RMSNorm and the 16 -> 64 -> 16 GELU MLP with
+  threadgroup-cached weights) plus the RMSNorm that feeds the next block, one
+  thread per pixel.
 
 Rounding is deliberately coarser-grained than the upstream autocast path,
 which rounds after nearly every elementwise op: norms, gains, modulation and
@@ -32,8 +36,11 @@ _SOURCE = r"""
 #include <metal_stdlib>
 using namespace metal;
 
-// One SIMD group per (batch, token, head) row of 128 values; lane i owns the
+// One SIMD group per (batch, head, token) row of 128 values; lane i owns the
 // rotary pairs i and i + 32, i.e. elements [2i, 2i+1] and [64+2i, 64+2i+1].
+// Grid: (32, n_src, batch * heads) so consecutive SIMD groups in a threadgroup
+// process consecutive tokens of the same head for contiguous [B, H, N, 128] stores
+// and zero 64-bit integer divisions.
 template <typename T, typename U>
 kernel void qk_norm_rope(
     device const T* src [[buffer(0)]],
@@ -41,77 +48,119 @@ kernel void qk_norm_rope(
     device const float* weight [[buffer(2)]],
     device const float* cos_table [[buffer(3)]],
     device const float* sin_table [[buffer(4)]],
-    constant long& n_src [[buffer(5)]],
-    constant long& n_dst [[buffer(6)]],
-    constant long& heads [[buffer(7)]],
-    constant long& dst_offset [[buffer(8)]],
-    constant long& row_stride [[buffer(9)]],
-    constant long& col_offset [[buffer(10)]],
+    constant uint& n_src [[buffer(5)]],
+    constant uint& n_dst [[buffer(6)]],
+    constant uint& heads [[buffer(7)]],
+    constant uint& dst_offset [[buffer(8)]],
+    constant uint& row_stride [[buffer(9)]],
+    constant uint& col_offset [[buffer(10)]],
     constant float& eps [[buffer(11)]],
     uint3 pos [[thread_position_in_grid]]) {
   const uint lane = pos.x;
-  const long row = pos.y;
-  if (row >= n_src * heads) {
+  const uint token = pos.y;
+  if (token >= n_src) {
     return;
   }
-  const long token = row / heads;
-  const long head = row % heads;
-  const long batch = pos.z;
+  const uint bh = pos.z;
+  const uint batch = bh / heads;
+  const uint head = bh - batch * heads;
 
-  device const T* x = src + (batch * n_src + token) * row_stride + col_offset + head * 128;
-  const uint e0 = 2 * lane;
-  const uint e1 = 64 + 2 * lane;
-  float a0 = float(x[e0]), a1 = float(x[e0 + 1]);
-  float b0 = float(x[e1]), b1 = float(x[e1 + 1]);
+  device const vec<T, 2>* x2 = reinterpret_cast<device const vec<T, 2>*>(
+      src + ((batch * n_src + token) * row_stride + col_offset + head * 128));
+  device const float2* w2 = reinterpret_cast<device const float2*>(weight);
+  const float2 a = float2(x2[lane]);
+  const float2 b = float2(x2[32 + lane]);
 
-  const float ss = simd_sum(a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1);
-  const float r = rsqrt(ss / 128.0f + eps);
-  a0 *= r * weight[e0];
-  a1 *= r * weight[e0 + 1];
-  b0 *= r * weight[e1];
-  b1 *= r * weight[e1 + 1];
+  const float ss = simd_sum(dot(a, a) + dot(b, b));
+  const float r = rsqrt(ss * (1.0f / 128.0f) + eps);
+  const float2 na = a * (r * w2[lane]);
+  const float2 nb = b * (r * w2[32 + lane]);
 
-  const long out_token = dst_offset + token;
-  const long t = out_token * 64;
+  const uint out_token = dst_offset + token;
+  const uint t = out_token * 64;
   const float ca = cos_table[t + lane], sa = sin_table[t + lane];
   const float cb = cos_table[t + 32 + lane], sb = sin_table[t + 32 + lane];
 
-  device U* y = dst + ((batch * heads + head) * n_dst + out_token) * 128;
-  y[e0] = U(a0 * ca - a1 * sa);
-  y[e0 + 1] = U(a0 * sa + a1 * ca);
-  y[e1] = U(b0 * cb - b1 * sb);
-  y[e1 + 1] = U(b0 * sb + b1 * cb);
+  device vec<U, 2>* y2 = reinterpret_cast<device vec<U, 2>*>(
+      dst + ((bh * n_dst + out_token) * 128));
+  y2[lane] = vec<U, 2>(float2(na.x * ca - na.y * sa, na.x * sa + na.y * ca));
+  y2[32 + lane] = vec<U, 2>(float2(nb.x * cb - nb.y * sb, nb.x * sb + nb.y * cb));
 }
 
-#define INSTANTIATE(T, U)                                                           \
-  template [[host_name("qk_norm_rope_" #T "_" #U)]] kernel void qk_norm_rope<T, U>( \
-      device const T*, device U*, device const float*, device const float*,         \
-      device const float*, constant long&, constant long&, constant long&,          \
-      constant long&, constant long&, constant long&, constant float&, uint3);
+// Interleaved float2 (cos, sin) table, writing token-major [B, N_dst, H, 128]
+// (which can alias src for zero-allocation in-place single-stream Q/K).
+// Grid: (32, heads, batch * n_src) -> contiguous reads and contiguous writes.
+template <typename T, typename U>
+kernel void qk_norm_rope_nhd(
+    device const T* src [[buffer(0)]],
+    device U* dst [[buffer(1)]],
+    device const float2* w2 [[buffer(2)]],
+    device const float2* cis [[buffer(3)]],
+    constant uint& n_src [[buffer(4)]],
+    constant uint& n_dst [[buffer(5)]],
+    constant uint& heads [[buffer(6)]],
+    constant uint& dst_offset [[buffer(7)]],
+    constant uint& cis_offset [[buffer(8)]],
+    constant uint& row_stride [[buffer(9)]],
+    constant uint& col_offset [[buffer(10)]],
+    constant float& eps [[buffer(11)]],
+    uint3 pos [[thread_position_in_grid]]) {
+  const uint lane = pos.x;
+  const uint head = pos.y;
+  if (head >= heads) {
+    return;
+  }
+  const uint bt = pos.z;
+  const uint batch = bt / n_src;
+  const uint token = bt - batch * n_src;
+
+  device const vec<T, 2>* x2 = reinterpret_cast<device const vec<T, 2>*>(
+      src + (bt * row_stride + col_offset + head * 128));
+  const float2 a = float2(x2[lane]);
+  const float2 b = float2(x2[32 + lane]);
+
+  const float ss = simd_sum(dot(a, a) + dot(b, b));
+  const float r = rsqrt(ss * (1.0f / 128.0f) + eps);
+  const float2 na = a * (r * w2[lane]);
+  const float2 nb = b * (r * w2[32 + lane]);
+
+  const uint ct = (cis_offset + token) * 64;
+  const float2 csa = cis[ct + lane];
+  const float2 csb = cis[ct + 32 + lane];
+
+  const uint out_token = dst_offset + token;
+  device vec<U, 2>* y2 = reinterpret_cast<device vec<U, 2>*>(
+      dst + (((batch * n_dst + out_token) * heads + head) * 128));
+  y2[lane] = vec<U, 2>(float2(na.x * csa.x - na.y * csa.y, na.x * csa.y + na.y * csa.x));
+  y2[32 + lane] = vec<U, 2>(float2(nb.x * csb.x - nb.y * csb.y, nb.x * csb.y + nb.y * csb.x));
+}
+
+#define INSTANTIATE_QK(T, U)                                                           \
+  template [[host_name("qk_norm_rope_" #T "_" #U)]] kernel void qk_norm_rope<T, U>(    \
+      device const T*, device U*, device const float*, device const float*,            \
+      device const float*, constant uint&, constant uint&, constant uint&,             \
+      constant uint&, constant uint&, constant uint&, constant float&, uint3);         \
+  template [[host_name("qk_norm_rope_nhd_" #T "_" #U)]] kernel void qk_norm_rope_nhd<T, U>( \
+      device const T*, device U*, device const float2*, device const float2*,          \
+      constant uint&, constant uint&, constant uint&, constant uint&, constant uint&,  \
+      constant uint&, constant uint&, constant float&, uint3);
 
 // every (projection, attention) dtype pair: trunk and pixel stage times --attention
-INSTANTIATE(float, float);
-INSTANTIATE(float, bfloat);
-INSTANTIATE(float, half);
-INSTANTIATE(bfloat, bfloat);
-INSTANTIATE(bfloat, half);
-INSTANTIATE(bfloat, float);
-INSTANTIATE(half, half);
-INSTANTIATE(half, bfloat);
-INSTANTIATE(half, float);
+INSTANTIATE_QK(float, float);
+INSTANTIATE_QK(float, bfloat);
+INSTANTIATE_QK(float, half);
+INSTANTIATE_QK(bfloat, bfloat);
+INSTANTIATE_QK(bfloat, half);
+INSTANTIATE_QK(bfloat, float);
+INSTANTIATE_QK(half, half);
+INSTANTIATE_QK(half, bfloat);
+INSTANTIATE_QK(half, float);
 
-// One SIMD group per token row; ``width`` is a multiple of 128 and lane i
-// owns the 4-vectors i, i + 32, ... so loads coalesce across the group.
-template <typename T>
-inline float inv_rms(device const T* x, uint lane, long width, float eps) {
-  device const vec<T, 4>* x4 = reinterpret_cast<device const vec<T, 4>*>(x);
-  float ss = 0.0f;
-  for (long j = lane; j < width / 4; j += 32) {
-    const float4 v = float4(x4[j]);
-    ss += dot(v, v);
-  }
-  return rsqrt(simd_sum(ss) / float(width) + eps);
-}
+// Single-pass 4-SIMD (128-thread) row kernels for width <= 4096 (e.g. D=2560:
+// 5 float4s per thread = 20 registers), so each input row is read from DRAM
+// exactly once instead of twice. Larger widths fall back to the 2-pass loop.
+constant constexpr uint ROW_TG = 128;
+constant constexpr uint MAX_REG_VECS = 8;
 
 template <typename T, typename U>
 kernel void rms_norm_modulate(
@@ -120,28 +169,59 @@ kernel void rms_norm_modulate(
     device const float* weight [[buffer(2)]],
     device const float* shift [[buffer(3)]],
     device const float* scale [[buffer(4)]],
-    constant long& rows [[buffer(5)]],
-    constant long& rows_per_batch [[buffer(6)]],
-    constant long& width [[buffer(7)]],
-    constant float& eps [[buffer(8)]],
-    constant long& mod_stride [[buffer(9)]],
-    uint2 pos [[thread_position_in_grid]]) {
-  const uint lane = pos.x;
-  const long row = pos.y;
-  if (row >= rows) {
-    return;
-  }
-  device const T* xr = x + row * width;
-  const float r = inv_rms(xr, lane, width, eps);
-  const long batch = row / rows_per_batch;
-  device const vec<T, 4>* x4 = reinterpret_cast<device const vec<T, 4>*>(xr);
+    constant uint& tokens [[buffer(5)]],
+    constant uint& width [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    constant uint& mod_stride [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint token = tg_pos.x;
+  const uint batch = tg_pos.y;
+  const uint row = batch * tokens + token;
+  const uint width4 = width >> 2;
+  device const vec<T, 4>* x4 = reinterpret_cast<device const vec<T, 4>*>(x + row * width);
   device vec<U, 4>* o4 = reinterpret_cast<device vec<U, 4>*>(out + row * width);
   device const float4* w4 = reinterpret_cast<device const float4*>(weight);
   device const float4* sh4 = reinterpret_cast<device const float4*>(shift + batch * mod_stride);
   device const float4* sc4 = reinterpret_cast<device const float4*>(scale + batch * mod_stride);
-  for (long j = lane; j < width / 4; j += 32) {
-    const float4 h = float4(x4[j]) * r * w4[j];
-    o4[j] = vec<U, 4>(h * (1.0f + sc4[j]) + sh4[j]);
+
+  threadgroup float sh_ss[4];
+  if (width4 <= ROW_TG * MAX_REG_VECS) {
+    float4 cached[MAX_REG_VECS];
+    float ss = 0.0f;
+    uint k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      const float4 v = float4(x4[j]);
+      cached[k] = v;
+      ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sh_ss[sid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (sh_ss[0] + sh_ss[1]) + (sh_ss[2] + sh_ss[3]);
+    const float r = rsqrt(tot / float(width) + eps);
+    k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      const float4 h = cached[k] * r * w4[j];
+      o4[j] = vec<U, 4>(h * (1.0f + sc4[j]) + sh4[j]);
+    }
+  } else {
+    float ss = 0.0f;
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      const float4 v = float4(x4[j]);
+      ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sh_ss[sid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (sh_ss[0] + sh_ss[1]) + (sh_ss[2] + sh_ss[3]);
+    const float r = rsqrt(tot / float(width) + eps);
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      const float4 h = float4(x4[j]) * r * w4[j];
+      o4[j] = vec<U, 4>(h * (1.0f + sc4[j]) + sh4[j]);
+    }
   }
 }
 
@@ -151,34 +231,64 @@ kernel void gated_residual_rms_norm(
     device const T* branch [[buffer(1)]],
     device const float* weight [[buffer(2)]],
     device const float* gate [[buffer(3)]],
-    constant long& rows [[buffer(4)]],
-    constant long& rows_per_batch [[buffer(5)]],
-    constant long& width [[buffer(6)]],
-    constant float& eps [[buffer(7)]],
-    constant long& mod_stride [[buffer(8)]],
-    uint2 pos [[thread_position_in_grid]]) {
-  const uint lane = pos.x;
-  const long row = pos.y;
-  if (row >= rows) {
-    return;
-  }
-  device const T* br = branch + row * width;
-  const float r = inv_rms(br, lane, width, eps);
-  const long batch = row / rows_per_batch;
-  device const vec<T, 4>* b4 = reinterpret_cast<device const vec<T, 4>*>(br);
+    constant uint& tokens [[buffer(4)]],
+    constant uint& width [[buffer(5)]],
+    constant float& eps [[buffer(6)]],
+    constant uint& mod_stride [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint token = tg_pos.x;
+  const uint batch = tg_pos.y;
+  const uint row = batch * tokens + token;
+  const uint width4 = width >> 2;
+  device const vec<T, 4>* b4 = reinterpret_cast<device const vec<T, 4>*>(branch + row * width);
   device float4* x4 = reinterpret_cast<device float4*>(residual + row * width);
   device const float4* w4 = reinterpret_cast<device const float4*>(weight);
   device const float4* g4 = reinterpret_cast<device const float4*>(gate + batch * mod_stride);
-  for (long j = lane; j < width / 4; j += 32) {
-    x4[j] += g4[j] * (float4(b4[j]) * r * w4[j]);
+
+  threadgroup float sh_ss[4];
+  if (width4 <= ROW_TG * MAX_REG_VECS) {
+    float4 cached[MAX_REG_VECS];
+    float ss = 0.0f;
+    uint k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      const float4 v = float4(b4[j]);
+      cached[k] = v;
+      ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sh_ss[sid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (sh_ss[0] + sh_ss[1]) + (sh_ss[2] + sh_ss[3]);
+    const float r = rsqrt(tot / float(width) + eps);
+    k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      x4[j] += g4[j] * (cached[k] * r * w4[j]);
+    }
+  } else {
+    float ss = 0.0f;
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      const float4 v = float4(b4[j]);
+      ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) sh_ss[sid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (sh_ss[0] + sh_ss[1]) + (sh_ss[2] + sh_ss[3]);
+    const float r = rsqrt(tot / float(width) + eps);
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      x4[j] += g4[j] * (float4(b4[j]) * r * w4[j]);
+    }
   }
 }
 
 #define INSTANTIATE_ROW(T, U)                                                                  \
   template [[host_name("rms_norm_modulate_" #T "_" #U)]] kernel void rms_norm_modulate<T, U>(   \
       device const T*, device U*, device const float*, device const float*,                    \
-      device const float*, constant long&, constant long&, constant long&, constant float&,    \
-      constant long&, uint2);
+      device const float*, constant uint&, constant uint&, constant float&, constant uint&,    \
+      uint, uint, uint, uint3);
 
 INSTANTIATE_ROW(float, bfloat);
 INSTANTIATE_ROW(float, float);
@@ -187,109 +297,245 @@ INSTANTIATE_ROW(float, half);
 #define INSTANTIATE_RESIDUAL(T)                                                                 \
   template [[host_name("gated_residual_rms_norm_" #T)]] kernel void gated_residual_rms_norm<T>( \
       device float*, device const T*, device const float*, device const float*,                 \
-      constant long&, constant long&, constant long&, constant float&, constant long&, uint2);
+      constant uint&, constant uint&, constant float&, constant uint&, uint, uint, uint, uint3);
 
 INSTANTIATE_RESIDUAL(bfloat);
 INSTANTIATE_RESIDUAL(float);
 INSTANTIATE_RESIDUAL(half);
 
-// Pixel stage, one thread per pixel with its 16 channels in registers. Like
-// the upstream autocast path, the stream and the MLP's matmul inputs and
-// outputs are stored in BF16; modulation and norms run in FP32 and round once.
+// Pixel stage, one thread per pixel with its 16 channels vectorized as 4 x bfloat4.
+// Weights (4.3 KiB) are loaded once per 256-thread threadgroup into threadgroup memory.
 constant constexpr int PIX = 16;
+constant constexpr int PIX4 = 4;
 constant constexpr int PIX_HIDDEN = 64;
 
 inline float round_bf16(float x) {
   return float(bfloat(x));
 }
 
-inline void store_normed(device bfloat* out, thread const float* x, device const float* weight, float eps) {
-  float ss = 0.0f;
-  for (int c = 0; c < PIX; ++c) {
-    ss += x[c] * x[c];
-  }
-  const float r = rsqrt(ss / PIX + eps);
-  for (int c = 0; c < PIX; ++c) {
-    out[c] = bfloat(x[c] * r * weight[c]);
+inline float4 round_bf16_4(float4 x) {
+  return float4(bfloat4(x));
+}
+
+inline float fast_exact_gelu_bf16(float a) {
+  if (a >= 5.0f) return a;
+  if (a <= -10.0f && isfinite(a)) return -0.0f;
+  return round_bf16(0.5f * a * (1.0f + c10::metal::erf(a * M_SQRT1_2_F)));
+}
+
+inline void store_normed4(
+    device bfloat4* out4, thread const float4* x4, threadgroup const float4* w4, float eps) {
+  const float ss = dot(x4[0], x4[0]) + dot(x4[1], x4[1]) + dot(x4[2], x4[2]) + dot(x4[3], x4[3]);
+  const float r = rsqrt(ss * (1.0f / float(PIX)) + eps);
+  for (int c = 0; c < PIX4; ++c) {
+    out4[c] = bfloat4(x4[c] * r * w4[c]);
   }
 }
 
 kernel void pixel_rms_norm(
-    device const bfloat* pixels [[buffer(0)]],
-    device bfloat* out [[buffer(1)]],
-    device const float* weight [[buffer(2)]],
-    constant long& n_pixels [[buffer(3)]],
+    device const bfloat4* pixels [[buffer(0)]],
+    device bfloat4* out [[buffer(1)]],
+    device const float4* weight [[buffer(2)]],
+    constant uint& n_pixels [[buffer(3)]],
     constant float& eps [[buffer(4)]],
-    uint idx [[thread_position_in_grid]]) {
+    uint idx [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float4 w4[PIX4];
+  if (tid < PIX4) {
+    w4[tid] = weight[tid];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (idx >= n_pixels) {
     return;
   }
-  float x[PIX];
-  for (int c = 0; c < PIX; ++c) {
-    x[c] = float(pixels[idx * PIX + c]);
+  float4 x4[PIX4];
+  device const bfloat4* src = pixels + idx * PIX4;
+  for (int c = 0; c < PIX4; ++c) {
+    x4[c] = float4(src[c]);
   }
-  store_normed(out + idx * PIX, x, weight, eps);
+  store_normed4(out + idx * PIX4, x4, w4, eps);
+}
+
+// Fused PixelEmbedder (proj + optional 2D sincos pos + patchify) + block0.norm1.
+// x: [B, C, H, W] FP32 (C = 3 or 4); writes pixels and normed_out in [B*Hp*Wp, p*p, 16] BF16.
+kernel void pixel_embed_norm(
+    device const float* x [[buffer(0)]],
+    device const bfloat* proj_w [[buffer(1)]],
+    device const bfloat* proj_b [[buffer(2)]],
+    device const bfloat4* pos_embed [[buffer(3)]],
+    device const float4* norm_w [[buffer(4)]],
+    device bfloat4* pixels_out [[buffer(5)]],
+    device bfloat4* normed_out [[buffer(6)]],
+    constant uint& batch [[buffer(7)]],
+    constant uint& channels [[buffer(8)]],
+    constant uint& height [[buffer(9)]],
+    constant uint& width [[buffer(10)]],
+    constant uint& patch [[buffer(11)]],
+    constant uint& has_pos [[buffer(12)]],
+    constant float& eps [[buffer(13)]],
+    uint idx [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float w_proj[PIX * 4];
+  threadgroup float b_proj[PIX];
+  threadgroup float4 nw4[PIX4];
+  if (tid < PIX * channels) {
+    w_proj[tid] = float(proj_w[tid]);
+  }
+  if (tid < PIX) {
+    b_proj[tid] = float(proj_b[tid]);
+  }
+  if (tid < PIX4) {
+    nw4[tid] = norm_w[tid];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint hw = height * width;
+  const uint total = batch * hw;
+  if (idx >= total) {
+    return;
+  }
+  const uint b = idx / hw;
+  const uint rem = idx - b * hw;
+  const uint p2 = patch * patch;
+  const uint patch_idx = rem / p2;
+  const uint in_patch = rem - patch_idx * p2;
+  const uint w_patches = width / patch;
+  const uint py = patch_idx / w_patches;
+  const uint px = patch_idx - py * w_patches;
+  const uint ly = in_patch / patch;
+  const uint lx = in_patch - ly * patch;
+  const uint y = py * patch + ly;
+  const uint x_coord = px * patch + lx;
+  const uint spatial = y * width + x_coord;
+
+  float inp[4];
+  device const float* xb = x + b * channels * hw + spatial;
+  for (uint c = 0; c < channels; ++c) {
+    inp[c] = float(bfloat(xb[c * hw]));
+  }
+
+  float4 out4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    float4 acc;
+    for (int k = 0; k < 4; ++k) {
+      const int oc = g * 4 + k;
+      float s = b_proj[oc];
+      for (uint c = 0; c < channels; ++c) {
+        s += inp[c] * w_proj[oc * channels + c];
+      }
+      acc[k] = round_bf16(s);
+    }
+    if (has_pos) {
+      acc = round_bf16_4(acc + float4(pos_embed[spatial * PIX4 + g]));
+    }
+    out4[g] = acc;
+    pixels_out[idx * PIX4 + g] = bfloat4(acc);
+  }
+  store_normed4(normed_out + idx * PIX4, out4, nw4, eps);
 }
 
 // mods per pixel: scale1, shift1, scale2, shift2 (16 each), the "post" PiT layout.
+// branch_pixels may equal n_pixels (normal) or n_pixels / 2 (CFG batch-2 sharing block-0 attn).
 kernel void pixel_mlp(
-    device bfloat* pixels [[buffer(0)]],
-    device const bfloat* branch [[buffer(1)]],
-    device const bfloat* mods [[buffer(2)]],
-    device const float* norm_weight [[buffer(3)]],
+    device bfloat4* pixels [[buffer(0)]],
+    device const bfloat4* branch [[buffer(1)]],
+    device const bfloat4* mods [[buffer(2)]],
+    device const float4* norm_weight [[buffer(3)]],
     device const bfloat* fc1_weight [[buffer(4)]],
     device const bfloat* fc1_bias [[buffer(5)]],
     device const bfloat* fc2_weight [[buffer(6)]],
     device const bfloat* fc2_bias [[buffer(7)]],
-    device const float* next_norm_weight [[buffer(8)]],
-    device bfloat* next_input [[buffer(9)]],
-    constant long& n_pixels [[buffer(10)]],
-    constant float& eps [[buffer(11)]],
-    uint idx [[thread_position_in_grid]]) {
+    device const float4* next_norm_weight [[buffer(8)]],
+    device bfloat4* next_input [[buffer(9)]],
+    constant uint& n_pixels [[buffer(10)]],
+    constant uint& branch_pixels [[buffer(11)]],
+    constant float& eps [[buffer(12)]],
+    uint idx [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float4 tg_fc1_w[PIX_HIDDEN * PIX4];  // [64][4] float4
+  threadgroup float4 tg_fc2_wT[PIX_HIDDEN * PIX4]; // [64][4] float4 (transposed for coalesced MAC)
+  threadgroup float tg_fc1_b[PIX_HIDDEN];
+  threadgroup float4 tg_fc2_b[PIX4];
+  threadgroup float4 tg_norm_w[PIX4];
+  threadgroup float4 tg_next_w[PIX4];
+
+  // Cooperative load by 256-thread threadgroup (256 threads == 64 * 4!)
+  if (tid < PIX_HIDDEN * PIX4) {
+    const uint j = tid >> 2;
+    const uint g = tid & 3;
+    const uint base = j * PIX + g * 4;
+    tg_fc1_w[tid] = float4(
+        float(fc1_weight[base]),
+        float(fc1_weight[base + 1]),
+        float(fc1_weight[base + 2]),
+        float(fc1_weight[base + 3]));
+    const uint c0 = g * 4;
+    tg_fc2_wT[tid] = float4(
+        float(fc2_weight[c0 * PIX_HIDDEN + j]),
+        float(fc2_weight[(c0 + 1) * PIX_HIDDEN + j]),
+        float(fc2_weight[(c0 + 2) * PIX_HIDDEN + j]),
+        float(fc2_weight[(c0 + 3) * PIX_HIDDEN + j]));
+  }
+  if (tid < PIX_HIDDEN) {
+    tg_fc1_b[tid] = float(fc1_bias[tid]);
+  }
+  if (tid < PIX4) {
+    const uint c0 = tid * 4;
+    tg_fc2_b[tid] = float4(
+        float(fc2_bias[c0]), float(fc2_bias[c0 + 1]), float(fc2_bias[c0 + 2]), float(fc2_bias[c0 + 3]));
+    tg_norm_w[tid] = norm_weight[tid];
+    tg_next_w[tid] = next_norm_weight[tid];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
   if (idx >= n_pixels) {
     return;
   }
-  device const bfloat* mod = mods + idx * 4 * PIX;
-  float x[PIX];
-  for (int c = 0; c < PIX; ++c) {
-    const float attn = float(branch[idx * PIX + c]);
-    const float modulated = round_bf16(attn * (1.0f + float(mod[c])) + float(mod[PIX + c]));
-    x[c] = round_bf16(float(pixels[idx * PIX + c]) + modulated);
+  const uint b_idx = idx < branch_pixels ? idx : idx - branch_pixels;
+  device bfloat4* pix = pixels + idx * PIX4;
+  device const bfloat4* br = branch + b_idx * PIX4;
+  device const bfloat4* mod = mods + idx * (4 * PIX4);
+
+  float4 x4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    const float4 attn = float4(br[g]);
+    const float4 modulated = round_bf16_4(attn * (1.0f + float4(mod[g])) + float4(mod[PIX4 + g]));
+    x4[g] = round_bf16_4(float4(pix[g]) + modulated);
   }
 
-  float ss = 0.0f;
-  for (int c = 0; c < PIX; ++c) {
-    ss += x[c] * x[c];
-  }
-  const float r = rsqrt(ss / PIX + eps);
-  float h[PIX];
-  for (int c = 0; c < PIX; ++c) {
-    h[c] = round_bf16(x[c] * r * norm_weight[c]);
+  const float ss = dot(x4[0], x4[0]) + dot(x4[1], x4[1]) + dot(x4[2], x4[2]) + dot(x4[3], x4[3]);
+  const float r = rsqrt(ss * (1.0f / float(PIX)) + eps);
+  float4 h4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    h4[g] = round_bf16_4(x4[g] * r * tg_norm_w[g]);
   }
 
-  float out[PIX];
-  for (int c = 0; c < PIX; ++c) {
-    out[c] = float(fc2_bias[c]);
+  float4 out4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    out4[g] = tg_fc2_b[g];
   }
   for (int j = 0; j < PIX_HIDDEN; ++j) {
-    float a = float(fc1_bias[j]);
-    for (int c = 0; c < PIX; ++c) {
-      a += h[c] * float(fc1_weight[j * PIX + c]);
-    }
-    a = round_bf16(a);
-    const float g = round_bf16(0.5f * a * (1.0f + c10::metal::erf(a * M_SQRT1_2_F)));
-    for (int c = 0; c < PIX; ++c) {
-      out[c] += g * float(fc2_weight[c * PIX_HIDDEN + j]);
-    }
+    const int base = j * PIX4;
+    const float a = round_bf16(
+        tg_fc1_b[j]
+        + dot(h4[0], tg_fc1_w[base])
+        + dot(h4[1], tg_fc1_w[base + 1])
+        + dot(h4[2], tg_fc1_w[base + 2])
+        + dot(h4[3], tg_fc1_w[base + 3]));
+    const float g_val = fast_exact_gelu_bf16(a);
+    out4[0] += g_val * tg_fc2_wT[base];
+    out4[1] += g_val * tg_fc2_wT[base + 1];
+    out4[2] += g_val * tg_fc2_wT[base + 2];
+    out4[3] += g_val * tg_fc2_wT[base + 3];
   }
 
-  for (int c = 0; c < PIX; ++c) {
-    const float mlp = round_bf16(out[c]);
-    const float modulated = round_bf16(mlp * (1.0f + float(mod[2 * PIX + c])) + float(mod[3 * PIX + c]));
-    x[c] = round_bf16(x[c] + modulated);
-    pixels[idx * PIX + c] = bfloat(x[c]);
+  for (int g = 0; g < PIX4; ++g) {
+    const float4 mlp = round_bf16_4(out4[g]);
+    const float4 modulated = round_bf16_4(mlp * (1.0f + float4(mod[2 * PIX4 + g])) + float4(mod[3 * PIX4 + g]));
+    x4[g] = round_bf16_4(x4[g] + modulated);
+    pix[g] = bfloat4(x4[g]);
   }
-  store_normed(next_input + idx * PIX, x, next_norm_weight, eps);
+  store_normed4(next_input + idx * PIX4, x4, tg_next_w, eps);
 }
 """
 
@@ -391,14 +637,105 @@ def qk_norm_rope(
         width,
         col_offset,
         float(eps),
-        threads=[32, tokens * heads, batch],
-        group_size=[32, 8, 1],
+        threads=[32, tokens, batch * heads],
+        group_size=[32, min(8, tokens), 1],
     )
     return out
 
 
-def _row_launch(rows: int) -> dict:
-    return {"threads": [32, rows, 1], "group_size": [32, 8, 1]}
+def qk_norm_rope_nhd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cis: torch.Tensor,
+    eps: float,
+    heads: int,
+    *,
+    col_offset: int = 0,
+    out: torch.Tensor | None = None,
+    offset: int = 0,
+    cis_offset: int = 0,
+    out_dtype: torch.dtype | None = None,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Fused per-head RMSNorm + RoPE -> token-major ``[B, N_out, H, 128]``.
+
+    ``cis``: contiguous FP32 ``[N_cis, 64, 2]`` interleaved ``(cos, sin)`` pairs.
+    When ``inplace=True`` (requires ``out is None``, ``col_offset == 0``, matching
+    dtype, and full width), updates ``x`` in place for zero extra allocation and
+    same-cache-line read/write. Callers feed ``result.transpose(1, 2)`` directly
+    to MPS SDPA with zero copy.
+    """
+    _require(
+        heads > 0 and col_offset >= 0 and offset >= 0 and cis_offset >= 0,
+        "heads must be positive and offsets nonnegative",
+    )
+    batch, tokens, width = x.shape
+    target_dtype = out.dtype if out is not None else (out_dtype or x.dtype)
+    if inplace:
+        _require(
+            out is None
+            and col_offset == 0
+            and offset == 0
+            and width == heads * HEAD_DIM
+            and x.dtype == target_dtype,
+            "qk_norm_rope_nhd inplace requires matching shape/dtype and zero offsets",
+        )
+        out = x.view(batch, tokens, heads, HEAD_DIM)
+    elif out is None:
+        out = x.new_empty(batch, tokens, heads, HEAD_DIM, dtype=target_dtype)
+    if x.device.type != "mps":
+        cols = x[..., col_offset : col_offset + heads * HEAD_DIM]
+        c_rows = slice(cis_offset, cis_offset + tokens)
+        d_rows = slice(offset, offset + tokens)
+        rotated = qk_norm_rope_reference(cols, weight, cis[c_rows, :, 0], cis[c_rows, :, 1], eps, out.dtype)
+        out[:, d_rows] = rotated.transpose(1, 2)
+        return out
+    _require(
+        col_offset + heads * HEAD_DIM <= width
+        and x.is_contiguous()
+        and col_offset % 2 == 0
+        and width % 2 == 0
+        and x.storage_offset() % 2 == 0
+        and x.numel() < 2**31,
+        "qk_norm_rope_nhd needs a contiguous [B, N, W] input holding the heads",
+    )
+    _require(
+        out.dim() == 4
+        and out.shape[0] == batch
+        and out.shape[2] == heads
+        and out.shape[3] == HEAD_DIM
+        and out.is_contiguous()
+        and out.storage_offset() % 2 == 0
+        and out.numel() < 2**31,
+        f"qk_norm_rope_nhd output must be a contiguous [{batch}, N, {heads}, {HEAD_DIM}] tensor",
+    )
+    _require(
+        cis.dim() == 3
+        and cis.shape[1:] == (HEAD_DIM // 2, 2)
+        and cis_offset + tokens <= cis.shape[0]
+        and offset + tokens <= out.shape[1],
+        "qk_norm_rope_nhd rotary table or output does not cover the written rows",
+    )
+    _require_fp32(weight=weight, cis=cis)
+    _require(weight.numel() == HEAD_DIM, f"qk_norm_rope_nhd gain must have {HEAD_DIM} entries")
+    name = f"qk_norm_rope_nhd_{_TYPE_NAMES[x.dtype]}_{_TYPE_NAMES[out.dtype]}"
+    getattr(_library(), name)(
+        x,
+        out,
+        weight,
+        cis,
+        tokens,
+        out.shape[1],
+        heads,
+        offset,
+        cis_offset,
+        width,
+        col_offset,
+        float(eps),
+        threads=[32, heads, batch * tokens],
+        group_size=[32, min(8, heads), 1],
+    )
+    return out
 
 
 def _per_batch(vector: torch.Tensor, batch: int, width: int) -> tuple[torch.Tensor, int]:
@@ -442,12 +779,12 @@ def rms_norm_modulate(
         weight,
         shift,
         scale,
-        batch * tokens,
         tokens,
         width,
         float(eps),
         shift_stride,
-        **_row_launch(batch * tokens),
+        threads=[128 * tokens, batch, 1],
+        group_size=[128, 1, 1],
     )
     return out
 
@@ -470,12 +807,12 @@ def gated_residual_rms_norm_(
         branch,
         weight,
         gate,
-        batch * tokens,
         tokens,
         width,
         float(eps),
         gate_stride,
-        **_row_launch(batch * tokens),
+        threads=[128 * tokens, batch, 1],
+        group_size=[128, 1, 1],
     )
     return residual
 
@@ -494,8 +831,69 @@ def pixel_rms_norm(pixels: torch.Tensor, weight: torch.Tensor, eps: float) -> to
     _require(weight.numel() == PIXEL_WIDTH, "pixel_rms_norm gain width mismatch")
     out = torch.empty_like(pixels)
     n_pixels = pixels.numel() // PIXEL_WIDTH
-    _library().pixel_rms_norm(pixels, out, weight, n_pixels, float(eps), threads=n_pixels, group_size=256)
+    grid = ((n_pixels + 255) // 256) * 256
+    _library().pixel_rms_norm(pixels, out, weight, n_pixels, float(eps), threads=grid, group_size=256)
     return out
+
+
+def pixel_embed_norm(
+    x: torch.Tensor,
+    embedder: torch.nn.Module,
+    norm_weight: torch.Tensor,
+    eps: float,
+    pixel_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``pixels = embedder(x.to(pixel_dtype))`` and ``h = pixel_rms_norm(pixels, norm_weight, eps)``."""
+    batch, channels, height, width = x.shape
+    patch = embedder.patch_size
+    if (
+        x.device.type != "mps"
+        or pixel_dtype != torch.bfloat16
+        or x.dtype != torch.float32
+        or not x.is_contiguous()
+        or channels not in (3, 4)
+        or embedder.proj.out_features != PIXEL_WIDTH
+        or embedder.proj.weight.dtype != torch.bfloat16
+        or embedder.proj.bias is None
+        or embedder.proj.bias.dtype != torch.bfloat16
+        or not embedder.proj.weight.is_contiguous()
+        or not embedder.proj.bias.is_contiguous()
+    ):
+        pixels = embedder(x.to(pixel_dtype))
+        return pixels, pixel_rms_norm(pixels, norm_weight, eps)
+    _require_fp32(norm_weight=norm_weight)
+    _require(norm_weight.numel() == PIXEL_WIDTH, "pixel_embed_norm gain width mismatch")
+    h_patches, w_patches = height // patch, width // patch
+    shape = (batch * h_patches * w_patches, patch * patch, PIXEL_WIDTH)
+    pixels = torch.empty(shape, device=x.device, dtype=torch.bfloat16)
+    normed = torch.empty(shape, device=x.device, dtype=torch.bfloat16)
+    has_pos = 1 if embedder.abs_pos_embed else 0
+    pos = (
+        embedder._pos(height, width, x.device, torch.bfloat16).contiguous()
+        if has_pos
+        else torch.empty(4, device=x.device, dtype=torch.bfloat16)
+    )
+    total = batch * height * width
+    grid = ((total + 255) // 256) * 256
+    _library().pixel_embed_norm(
+        x,
+        embedder.proj.weight,
+        embedder.proj.bias,
+        pos,
+        norm_weight,
+        pixels,
+        normed,
+        batch,
+        channels,
+        height,
+        width,
+        patch,
+        has_pos,
+        float(eps),
+        threads=grid,
+        group_size=256,
+    )
+    return pixels, normed
 
 
 def pixel_mlp_reference(
@@ -537,13 +935,21 @@ def pixel_mlp_(
     """Finish a post-modulated PiT block in place; return the next block's normed input.
 
     ``pixels``/``branch``: BF16 ``[..., 16]`` (stream, attention branch);
+    ``branch`` may also have half as many leading rows as ``pixels`` when CFG batch 2
+    shares an identical first-block attention output.
     ``mods``: BF16 ``[..., 64]`` per pixel (scale1, shift1, scale2, shift2).
     """
+    shared_branch = (
+        branch.shape[1:] == pixels.shape[1:]
+        and pixels.shape[0] % 2 == 0
+        and branch.shape[0] == pixels.shape[0] // 2
+    )
     if pixels.device.type != "mps" or pixels.dtype != torch.bfloat16:
-        return pixel_mlp_reference(pixels, branch, mods, norm_weight, fc1, fc2, next_norm_weight, eps)
+        b_full = branch.repeat(2, *([1] * (branch.dim() - 1))) if shared_branch else branch
+        return pixel_mlp_reference(pixels, b_full, mods, norm_weight, fc1, fc2, next_norm_weight, eps)
     _require(
         pixels.shape[-1] == PIXEL_WIDTH
-        and branch.shape == pixels.shape
+        and (branch.shape == pixels.shape or shared_branch)
         and mods.shape == (*pixels.shape[:-1], 4 * PIXEL_WIDTH)
         and fc1.weight.shape == (PIXEL_HIDDEN, PIXEL_WIDTH)
         and fc2.weight.shape == (PIXEL_WIDTH, PIXEL_HIDDEN)
@@ -565,6 +971,8 @@ def pixel_mlp_(
     )
     next_input = torch.empty_like(pixels)
     n_pixels = pixels.numel() // PIXEL_WIDTH
+    branch_pixels = branch.numel() // PIXEL_WIDTH
+    grid = ((n_pixels + 255) // 256) * 256
     _library().pixel_mlp(
         pixels,
         branch,
@@ -577,8 +985,9 @@ def pixel_mlp_(
         next_norm_weight,
         next_input,
         n_pixels,
+        branch_pixels,
         float(eps),
-        threads=n_pixels,
+        threads=grid,
         group_size=256,
     )
     return next_input

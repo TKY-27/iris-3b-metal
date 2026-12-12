@@ -1,8 +1,9 @@
 """Feed-forward variants."""
 
 import torch
-import torch.nn.functional as F
 from torch import nn
+
+from iris3b.nn.modulation import gelu_bf16_, silu_mul_
 
 
 def autocast_operand(x: torch.Tensor) -> torch.Tensor:
@@ -37,7 +38,7 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = autocast_operand(x)
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        return self.w2(silu_mul_(self.w1(x), self.w3(x)))
 
 
 class GeluMLP(nn.Module):
@@ -50,4 +51,4 @@ class GeluMLP(nn.Module):
         self.fc2 = nn.Linear(hidden, dim, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(F.gelu(self.fc1(x)))
+        return self.fc2(gelu_bf16_(self.fc1(x)))

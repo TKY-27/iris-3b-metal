@@ -26,6 +26,7 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 
 from iris3b.config import TextEncoderConfig
+from iris3b.nn.modulation import silu_mul_
 from iris3b.text.base import TextEncoding
 from iris3b.text.qwen3_vl import _PROMPT_PREFIX, _PROMPT_SUFFIX
 from iris_metal.cache import cached_snapshot
@@ -97,6 +98,7 @@ class StreamingQwen3VLEncoder:
         self._weight_map = {key: root / shard for key, shard in weight_map.items()}
         self._readers: dict[Path, safe_open] = {}
         self._sources: list[torch.Tensor] = []
+        self._buffers: dict[str, torch.Tensor] = {}
 
         self.tokenizer = AutoTokenizer.from_pretrained(root)
         self._prefix = self.tokenizer.encode(_PROMPT_PREFIX, add_special_tokens=False)
@@ -111,11 +113,18 @@ class StreamingQwen3VLEncoder:
             self._readers[path] = safe_open(str(path), framework="pt", device="cpu")
         return self._readers[path]
 
-    def _tensor(self, name: str) -> torch.Tensor:
+    def _tensor(self, name: str, key: str | None = None) -> torch.Tensor:
         source = self._reader(name).get_tensor(_PREFIX + name)
-        if self.device.type == "mps":
-            self._sources.append(source)
-        return source.to(self.device, self.dtype, non_blocking=self.device.type == "mps")
+        if self.device.type != "mps":
+            return source.to(self.device, self.dtype)
+        self._sources.append(source)
+        if key is None:
+            return source.to(self.device, self.dtype, non_blocking=True)
+        buf = self._buffers.get(key)
+        if buf is None or buf.shape != source.shape:
+            buf = torch.empty(source.shape, device=self.device, dtype=self.dtype)
+            self._buffers[key] = buf
+        return buf.copy_(source, non_blocking=True)
 
     def _token_ids(self, texts: list[str]) -> list[list[int]]:
         captions = self.tokenizer(texts, add_special_tokens=False)["input_ids"]
@@ -152,7 +161,7 @@ class StreamingQwen3VLEncoder:
         attn = F.scaled_dot_product_attention(q, k, v.transpose(1, 2), is_causal=True, enable_gqa=True)
         h = h + F.linear(attn.transpose(1, 2).reshape(batch, length, -1), w["o_proj"])
         x = rms_norm(h, w["post_attention_layernorm"], self.eps)
-        return h + F.linear(F.silu(F.linear(x, w["gate_proj"])) * F.linear(x, w["up_proj"]), w["down_proj"])
+        return h + F.linear(silu_mul_(F.linear(x, w["gate_proj"]), F.linear(x, w["up_proj"])), w["down_proj"])
 
     def encode(self, texts: list[str], raise_if_cancelled: Callable[[], None] | None = None) -> TextEncoding:
         """``[B, max_length, layers, dim]`` states and ``[B, max_length]`` mask for ``texts``.
@@ -166,6 +175,7 @@ class StreamingQwen3VLEncoder:
                     torch.mps.synchronize()
             finally:
                 self._sources.clear()
+                self._buffers.clear()
                 self._readers.clear()  # closes the shard files (8 GB mapped) between requests
 
     @torch.no_grad()
@@ -183,7 +193,7 @@ class StreamingQwen3VLEncoder:
         for index in range(max(self.hidden_layers)):
             if raise_if_cancelled is not None:
                 raise_if_cancelled()
-            weights = {key: self._tensor(f"layers.{index}.{name}.weight") for key, name in names.items()}
+            weights = {key: self._tensor(f"layers.{index}.{name}.weight", key) for key, name in names.items()}
             for i, (cos, sin) in enumerate(ropes):
                 states[i] = self._layer(states[i], cos, sin, weights)
                 if index + 1 in self.hidden_layers:

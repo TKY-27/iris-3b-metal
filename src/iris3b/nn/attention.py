@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from iris3b.nn.modulation import gated_attn_transpose_, qk_norm_rope_operand
 from iris3b.nn.norms import RMSNorm
 from iris3b.nn.rope import apply_rope
 
@@ -123,7 +124,24 @@ class SelfAttention(nn.Module):
         """``attn_mask``: optional bool mask broadcastable to [B, heads, N, N],
         True = attend. Default None keeps the unmasked (and flash-eligible) path."""
         batch, n, dim = x.shape
-        q, k, v = self.qkv(x).reshape(batch, n, 3, self.num_heads, self.head_dim).unbind(2)
+        qkv = self.qkv(x)
+        if rope is not None and not torch.is_grad_enabled():
+            q = qk_norm_rope_operand(qkv, self.q_norm, rope, self.num_heads, self.head_dim)
+            if q is not None:
+                k = qk_norm_rope_operand(
+                    qkv, self.k_norm, rope, self.num_heads, self.head_dim, col_offset=dim
+                )
+                if k is not None:
+                    v = qkv.narrow(2, 2 * dim, dim).view(batch, n, self.num_heads, self.head_dim)
+                    out = scaled_dot_product(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        backend=self.backend,
+                        attn_mask=attn_mask,
+                    )
+                    return self.proj(out.transpose(1, 2).reshape(batch, n, dim))
+        q, k, v = qkv.reshape(batch, n, 3, self.num_heads, self.head_dim).unbind(2)
         q, k = self.q_norm(q), self.k_norm(k)
         if rope is not None:
             q, k = apply_rope(q, k, rope)
@@ -210,6 +228,9 @@ class JointAttention(nn.Module):
         rope_txt: torch.Tensor | None = None,
         gate_x: torch.Tensor | None = None,
         gate_y: torch.Tensor | None = None,
+        *,
+        gate_x_logits: torch.Tensor | None = None,
+        gate_y_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """``gate_x``/``gate_y``: multiplicative [B, N, D] gates already squashed
         by the caller, applied to each stream's attention output before its
@@ -217,6 +238,75 @@ class JointAttention(nn.Module):
         which also rejects a ``gate_y`` it could not apply."""
         batch, n_img, dim = x.shape
         n_txt = y.shape[1]
+        if (
+            not torch.is_grad_enabled()
+            and self.qkv_x is None
+            and rope_txt is not None
+            and x.device.type == "mps"
+            and x.dtype == torch.bfloat16
+            and y.dtype == torch.bfloat16
+        ):
+            n_total = n_txt + n_img
+            q = torch.empty((batch, n_total, self.num_heads, self.head_dim), device=x.device, dtype=x.dtype)
+            k = torch.empty(
+                (batch, n_total, self.num_kv_heads, self.head_dim), device=x.device, dtype=x.dtype
+            )
+            qy_raw = self.q_proj_y(y)
+            if (
+                qk_norm_rope_operand(
+                    qy_raw, self.q_norm_y, rope_txt, self.num_heads, self.head_dim, out=q, dst_offset=0
+                )
+                is not None
+            ):
+                qx_raw = self.q_proj_x(x)
+                ky_raw = self.k_proj_y(y)
+                kx_raw = self.k_proj_x(x)
+                ok = (
+                    qk_norm_rope_operand(
+                        qx_raw,
+                        self.q_norm_x,
+                        rope_img,
+                        self.num_heads,
+                        self.head_dim,
+                        out=q,
+                        dst_offset=n_txt,
+                    )
+                    is not None
+                    and qk_norm_rope_operand(
+                        ky_raw,
+                        self.k_norm_y,
+                        rope_txt,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        out=k,
+                        dst_offset=0,
+                    )
+                    is not None
+                    and qk_norm_rope_operand(
+                        kx_raw,
+                        self.k_norm_x,
+                        rope_img,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        out=k,
+                        dst_offset=n_txt,
+                    )
+                    is not None
+                )
+                if ok:
+                    v = torch.cat([self.v_proj_y(y), self.v_proj_x(x)], dim=1).view(
+                        batch, n_total, self.num_kv_heads, self.head_dim
+                    )
+                    out = scaled_dot_product(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        backend=self.backend,
+                        enable_gqa=self.num_kv_heads != self.num_heads,
+                    )
+                    return self._finish_joint(
+                        out, batch, n_txt, n_img, dim, gate_x, gate_y, gate_x_logits, gate_y_logits
+                    )
         qx, kx, vx = self._project(x, "x")
         qy, ky, vy = self._project(y, "y")
         qx, kx = self.q_norm_x(qx), self.k_norm_x(kx)
@@ -230,15 +320,44 @@ class JointAttention(nn.Module):
         out = scaled_dot_product(
             q, k, v, backend=self.backend, enable_gqa=self.num_kv_heads != self.num_heads
         )
+        return self._finish_joint(out, batch, n_txt, n_img, dim, gate_x, gate_y, gate_x_logits, gate_y_logits)
+
+    def _finish_joint(
+        self,
+        out: torch.Tensor,
+        batch: int,
+        n_txt: int,
+        n_img: int,
+        dim: int,
+        gate_x: torch.Tensor | None,
+        gate_y: torch.Tensor | None,
+        gate_x_logits: torch.Tensor | None,
+        gate_y_logits: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.proj_y is None and (gate_y is not None or gate_y_logits is not None):
+            raise ValueError("gate_y was passed to a JointAttention built with text_out=False")
+        if gate_x_logits is not None and (self.proj_y is None or gate_y_logits is not None):
+            out_x = gated_attn_transpose_(gate_x_logits, out, token_offset=n_txt)
+            if out_x is not None:
+                if self.proj_y is None:
+                    return self.proj_x(out_x), None
+                out_y = gated_attn_transpose_(gate_y_logits, out, token_offset=0)
+                if out_y is None:
+                    out_y = out[:, :, :n_txt].transpose(1, 2).reshape(batch, n_txt, dim) * torch.sigmoid(
+                        gate_y_logits
+                    )
+                return self.proj_x(out_x), self.proj_y(out_y)
         out = out.transpose(1, 2).reshape(batch, n_txt + n_img, dim)
         out_x = out[:, n_txt:]
-        if gate_x is not None:
+        if gate_x_logits is not None:
+            out_x = out_x * torch.sigmoid(gate_x_logits)
+        elif gate_x is not None:
             out_x = out_x * gate_x
         if self.proj_y is None:
-            if gate_y is not None:
-                raise ValueError("gate_y was passed to a JointAttention built with text_out=False")
             return self.proj_x(out_x), None
         out_y = out[:, :n_txt]
-        if gate_y is not None:
+        if gate_y_logits is not None:
+            out_y = out_y * torch.sigmoid(gate_y_logits)
+        elif gate_y is not None:
             out_y = out_y * gate_y
         return self.proj_x(out_x), self.proj_y(out_y)

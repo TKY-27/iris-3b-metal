@@ -340,14 +340,33 @@ class IrisDiT(nn.Module):
         shared = (
             {core: core(cond) for core in self.modulation_cores.values()} if precompute_modulation else None
         )
+        rope_joint = (
+            torch.cat([rope_txt, rope_img])
+            if shared is not None and rope_txt is not None and not torch.is_grad_enabled()
+            else None
+        )
+        can_inplace = not torch.is_grad_enabled() and not capture
+        y_private = prepared_text is None
         features: dict[int, torch.Tensor] = {}
         tokens = None  # joined [text | image] rows, inference only
         for i, block in enumerate(self.blocks):
             if shared is not None and isinstance(block, SingleStreamBlock):
                 if tokens is None:
                     tokens = torch.cat([y, s], dim=1)
-                tokens = block.forward_joint(tokens, y.shape[1], cond, rope_img, rope_txt, shared)
+                tokens = block.forward_joint(
+                    tokens,
+                    y.shape[1],
+                    cond,
+                    rope_img,
+                    rope_txt,
+                    shared,
+                    rope_joint=rope_joint,
+                    inplace=can_inplace,
+                )
                 s = tokens[:, y.shape[1] :] if block.text_out else tokens
+            elif shared is not None and policy == "none" and can_inplace:
+                s, y = block(s, y, cond, rope_img, rope_txt, shared, inplace_x=True, inplace_y=y_private)
+                y_private = True
             else:
                 inputs = (s, y, cond, rope_img, rope_txt)
                 if shared is not None:
@@ -366,7 +385,10 @@ class IrisDiT(nn.Module):
             pixels = self.pixel_embedder(x)  # [B*L, p*p, d_pix]
             rope_pix = self._fetch_rope_pix(grid, x.device)
             for i, block in enumerate(self.pixel_blocks):
-                pixels = ac.run(block, (pixels, s_cond, rope_pix, grid), policy, i, every)
+                if policy == "none" and can_inplace:
+                    pixels = block(pixels, s_cond, rope_pix, grid, inplace=True)
+                else:
+                    pixels = ac.run(block, (pixels, s_cond, rope_pix, grid), policy, i, every)
             out = self.final_layer(pixels)  # [B*L, p*p, C]
             folded = out.reshape(batch, n_patches, p * p, -1).permute(0, 3, 2, 1)
             folded = folded.reshape(batch, -1, n_patches)

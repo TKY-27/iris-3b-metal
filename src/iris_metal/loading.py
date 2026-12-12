@@ -61,6 +61,10 @@ def load_weights(
                 raise_if_cancelled()
             state[key] = reader.get_tensor(key).to(device).to(linear.get(key, torch.float32))
     model.load_state_dict(state, strict=True, assign=True)
+    del state
+    if device.type == "mps" and dtype != torch.float32:
+        # Reclaim freed FP32 staging buffers accumulated during GPU casts.
+        torch.mps.empty_cache()
     return model.eval().requires_grad_(False)
 
 

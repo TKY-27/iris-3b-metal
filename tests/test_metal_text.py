@@ -170,3 +170,27 @@ def test_streaming_encoder_stops_between_layers_and_stays_exact(tmp_path, tokeni
     actual = encoder.encode(["a fox", ""], raise_if_cancelled=lambda: None)
     assert actual.embeddings.view(torch.int16).equal(expected.embeddings.view(torch.int16))
     assert actual.mask.equal(expected.mask)
+
+
+@pytest.mark.skipif(
+    not torch.backends.mps.is_available() or os.environ.get("IRIS_SKIP_GPU_TESTS") == "1",
+    reason="needs an Apple Silicon GPU",
+)
+def test_streaming_encoder_reuses_mps_layer_buffers_and_clears_after_encode(
+    tmp_path, tokenizer_dir, monkeypatch
+):
+    _tiny_text_model(tmp_path, tokenizer_dir)
+    cfg = TextEncoderConfig(pretrained=str(tmp_path), dim=64, max_length=24, hidden_layers=[1, 3, 4])
+    encoder = StreamingQwen3VLEncoder(cfg, torch.device("mps"))
+    seen_ptrs = []
+    original = encoder._layer
+
+    def track(h, cos, sin, w):
+        seen_ptrs.append(w["q_proj"].data_ptr())
+        return original(h, cos, sin, w)
+
+    monkeypatch.setattr(encoder, "_layer", track)
+    encoder.encode(["a fox"])
+    assert len(seen_ptrs) == 4
+    assert len(set(seen_ptrs)) == 1  # one reusable MPS buffer across all layers
+    assert not encoder._buffers and not encoder._sources and not encoder._readers

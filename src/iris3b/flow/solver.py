@@ -60,16 +60,23 @@ class FlowDPMSolver:
     ) -> torch.Tensor:
         lo, hi = self.cfg_interval
         use_cfg = uncond is not None and self.cfg_scale != 1.0 and lo < t < hi
-        rows = 2 * x.shape[0] if use_cfg else x.shape[0]
-        t_model = torch.full((rows,), t * self.num_timesteps, device=x.device, dtype=torch.float32)
         if not use_cfg:
+            t_model = torch.full((x.shape[0],), t * self.num_timesteps, device=x.device, dtype=torch.float32)
             return self.model_fn(x, t_model, cond)
         text = self._cfg_text
         if text is None:
             text = torch.cat([uncond, cond], dim=0)
             if self.reuse_cfg_text:
                 self._cfg_text = text
-        out = self.model_fn(torch.cat([x, x], dim=0), t_model, text)
+        if self.reuse_cfg_text and x.shape[0] == 1:
+            x_cfg = x.expand(2, -1, -1, -1)
+            t_model = torch.full((1,), t * self.num_timesteps, device=x.device, dtype=torch.float32).expand(2)
+        else:
+            x_cfg = torch.cat([x, x], dim=0)
+            t_model = torch.full(
+                (2 * x.shape[0],), t * self.num_timesteps, device=x.device, dtype=torch.float32
+            )
+        out = self.model_fn(x_cfg, t_model, text)
         out_uncond, out_cond = out.chunk(2, dim=0)
         return out_uncond + self.cfg_scale * (out_cond - out_uncond)
 
