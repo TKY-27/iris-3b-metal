@@ -15,6 +15,11 @@ dependencies = [
     "numpy>=1.26",
 ]
 
+[project.urls]
+Repository = "https://github.com/TKY-27/iris-3b-metal"
+Issues = "https://github.com/TKY-27/iris-3b-metal/issues"
+Changelog = "https://github.com/TKY-27/iris-3b-metal/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 # the upstream CUDA training and fine-tuning stack
 train = [

@@ -18,29 +18,19 @@ An Apple Silicon inference engine built on the Iris-3B repository
 (https://github.com/speridlabs/iris-3b, revision a8d1523). It is not an
 official Speridlabs release.
 
-Added: src/iris_metal/, apps/macos/, benchmarks/, assets/metal/,
-assets/downstream/, assets/benchmarks/, scripts/benchmark.py, scripts/compare_runs.py,
-scripts/denoise_fixture.py, scripts/evaluate.py, scripts/plot_benchmarks.py,
-scripts/precision_study.py, scripts/restore_study.py, tests/test_metal_*.py,
-tests/test_compare_runs.py, tests/test_data_retries.py, .github/, and the
-CHANGELOG, CONTRIBUTING and SECURITY documents.
-Modified upstream files: README.md (now about this engine; the upstream README
-is kept unchanged as UPSTREAM_README.md), pyproject.toml (package name,
-inference-only default dependencies, a "train" extra for the upstream training
-stack, the iris-metal command), and .gitignore. Upstream Python sources,
-scripts and tests use consistent formatting; src/iris3b/data/datasets.py
-also keeps corrupt-sample retries within the batch's shape bucket.
-src/iris3b/sampling.py includes the official deterministic Turbo sampler from
-Speridlabs revision cee0c130a62a9c288ad8918f1f7cdf23cc228d69.
-Inference-only changes that keep results bit-identical: src/iris3b/sampling.py
-checks the final Turbo sample before clamping; models/dit.py,
-models/blocks/{mmdit,single_stream}.py and
-nn/{norms,mlp,embeddings,modulation}.py reuse conditioning and casts, keep
-single-stream tokens joined, fuse normalization epilogues on Apple GPUs and
-bound per-size caches; flow/solver.py builds guidance inputs once; downstream/restoration.py
-skips unused colour-fix work. Training and gradient paths are unchanged.
-Turbo validation utilities: scripts/validate_turbo.py,
-scripts/pair_turbo_storage.py and scripts/profile_generation.py.
+This fork adds the Metal inference engine, macOS client, command-line and HTTP
+interfaces, benchmarks, validation tools, tests, documentation and CI.
+The original README is preserved as UPSTREAM_README.md. Packaging, dependency
+groups, formatting and ignore rules have changed.
+
+Changes under src/iris3b/ include shape-aware retries in data/datasets.py,
+the deterministic Turbo sampler from Speridlabs revision
+cee0c130a62a9c288ad8918f1f7cdf23cc228d69 and pre-clamp checks in sampling.py.
+Inference changes cover guidance in flow/solver.py, colour correction in
+downstream/restoration.py, conditioning and token reuse in models/dit.py and
+models/blocks/{mmdit,pit,single_stream}.py, and Metal attention, normalization,
+modulation, caching and memory management in nn/{attention,embeddings,mlp,
+modulation,norms}.py.
 
 No model weights are included. At runtime the engine downloads the unmodified
 Iris-3B Original or Turbo checkpoint (https://huggingface.co/speridlabs/iris-3b) and

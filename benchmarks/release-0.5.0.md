@@ -19,21 +19,30 @@ All runs used a base Apple M5 MacBook Pro (24 GiB unified memory, macOS 27.0.1, 
 - **Boundaries:** Cold requests measure the first `IrisPipeline` call in a fresh process (checkpoint load, streamed Qwen encoding, Metal setup, denoising, RGB conversion, and metadata attachment; Python imports and PNG disk writes excluded). Model load (`load_dit`) is a sub-interval of the cold request. Warm requests repeat the cached prompt in the same process. Each row reports the median of 4 warm requests; every process unloaded to **zero live MPS tensor allocation** (~1.7 MiB driver overhead).
 - **Checkpoints:** Original SHA-256 `a90e1f4c197bac8491f82078def68884b6a3527ea7fc97a693e3e367372aa80f` (`7445443`); Official Turbo SHA-256 `7148dbba3117567e34c86fadaae6e10325feb2c0ff3f43fe4938c15c75b356e1` (`adc05b9`, deterministic flow-Euler sigmas `1, 0.938, 0.833, 0.625` from upstream `cee0c13`). Source digests are archived in [`results/2026-10-14-release/`](./results/2026-10-14-release/).
 
-## Quality Review & BF16 Remediation
+## Quality review
 
-Across the eight-prompt `1024 × 1024` study against an FP32 non-autocast oracle (`scripts/validate_turbo.py`), the mixed-precision Metal FP16 candidate achieved lower mean LPIPS (`0.0325`, PSNR `33.4 dB`) than official BF16 (`0.0785`, PSNR `26.2 dB`) on all 8 prompts, with trunk activations bounded at `956` in / `1936` out. However:
+On [eight prompts](results/2026-10-14-release/quality.json) at 1024 × 1024, the FP16
+candidate improved mean LPIPS against FP32 from 0.0785 to 0.0325 and PSNR from
+26.2 to 33.4 dB. On storefront seed 1 it rendered `FRESH BRIEAD`. FP32 and official
+BF16 both rendered `FRESH BREAD`. FP32 attention nearly doubled denoising time
+without fixing the spelling.
 
-1. **Concrete typography regression:** On storefront seed 1, both FP32 and official BF16 spelled `FRESH BREAD`, whereas the FP16 candidate rendered `FRESH BRIEAD` (FP32 attention nearly doubled denoising time to `13.8–14.0 s` without fixing the spelling).
-2. **Release gate decision:** Independent review classified reproducible loss of requested sign text as a blocking Medium defect that lower average LPIPS cannot offset.
-3. **Verified remediation:** Production Turbo was restored to the official BF16-autocast forward with BF16 linear storage (reducing live GPU weight allocation from `12.16 GB` to `6.11 GB` vs. FP32 master weights while remaining bitwise identical to the official recipe). Rerunning storefront seed 1 matched the official BF16 pixel digest (`e478e758bba40a7cf8b9cef97c812b576eda82592ab489a8e44d6fdcbd201a20`) and restored `FRESH BREAD` ([`quality-fix.json`](./results/2026-10-14-release/quality-fix.json)). Original seed-0 parity hashes also matched bitwise at 10 steps (`3ce7731df33dcd16b80c92d92deb9c4aaf0a95693c7756f46ee9d214c6a090ef`) and 20 steps (`1b1488cb81cae7fda454830036779b27a5090262db02a508ab8df59b504e1a5e`), with 440 Python tests and 84 Swift tests passing in both English and Japanese locales.
+The release kept official BF16 autocast with BF16 linear storage. This reduced live
+GPU weight allocation from 12.16 GB to 6.11 GB versus FP32 master weights.
+[Parity checks](results/2026-10-14-release/quality-fix.json) confirmed the official
+storefront digest and Original seed 0 at 10 and 20 steps.
 
 ## Reproduction
 
-```bash
-HF_HUB_OFFLINE=1 python scripts/profile_generation.py --checkpoint iris-3b/turbo --seed 0 --repeats 2 --out turbo-run
-HF_HUB_OFFLINE=1 python scripts/profile_generation.py --checkpoint iris-3b --steps 10 --seed 0 --repeats 3 --out original-10
-HF_HUB_OFFLINE=1 python scripts/profile_generation.py --checkpoint iris-3b --steps 20 --seed 0 --repeats 3 --out original-20
-python scripts/plot_release_benchmarks.py benchmarks/results/2026-10-14-release
-```
+Follow the [baseline instructions](README.md#establish-a-baseline) using the release
+checkout and the settings above. Use `scripts/profile_generation.py` for pipeline
+measurements and `scripts/validate_turbo.py` for saved-fixture comparisons.
+The unshipped FP16 candidate is historical. To regenerate the chart, use an environment with Matplotlib (included in the
+`train` extra). Work on a copy because the plotter rewrites `summary.json`.
 
-For FP32/BF16 numerical comparisons on saved noise and conditioning fixtures, use `scripts/validate_turbo.py` (`prepare`, `fp32`, `reference`, `upstream-bf16`).
+```sh
+mkdir -p runs
+run=$(mktemp -d runs/chart.XXXXXXXX)
+cp -R benchmarks/results/2026-10-14-release "$run/results"
+python scripts/plot_release_benchmarks.py "$run/results" --out "$run/turbo.svg"
+```

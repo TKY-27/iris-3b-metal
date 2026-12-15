@@ -1,14 +1,48 @@
-# Benchmarks & Optimization Records
+# Benchmark guide
 
-This directory holds the reproducible benchmark summaries, raw JSON/log artifacts, evaluation prompt split (`prompts.json`), and historical records of rejected optimization candidates so dead-end experiments are not repeated.
+## Establish a baseline
 
-## Benchmark Sessions (Do Not Pool Across Sessions)
+Use the [development environment](../CONTRIBUTING.md#python) from a Git checkout.
+Confirm the imported packages come from that checkout. Record the commit and any diff,
+OS, hardware, power mode, dependency versions, checkpoint hashes and prompt split.
+Check GPU activity and swap before each block. Treat a noisy run as inconclusive.
 
-Each session below ran under distinct background GPU and system swap conditions on the same M5 MacBook Pro (`Mac17,2`, 10-core CPU/GPU, 24 GiB unified memory, macOS 27.0.1, Python 3.14.8, PyTorch 2.14.1, Transformers 5.19.0, AC power, Low Power Mode off) and must only be compared within its own paired/interleaved blocks:
+The examples assume local Original and Turbo exports in `iris-3b/` and `iris-3b/turbo/`
+and a cached Qwen encoder. Use a fresh directory for each process.
 
-1. **[v0.6.0 Exactness-First Optimization & Independent Audit (`optimization-2026-10-18.md`)](./optimization-2026-10-18.md):** Fused bit-identical Metal RMSNorm/modulation, PiT BF16 norm-operand, and residual tails for official BF16 Turbo (`12.52 s → 9.81 s` repeated, `18.30 s → 14.05 s` changed prompt with real Qwen text encoding), lazy CLI imports (`654 ms → 77 ms` `--help`), and gallery scroll-gutter layout stabilization.
-2. **[v0.5.0 Release Measurements & Quality Gate (`release-0.5.0.md`)](./release-0.5.0.md):** Raw records (`results/2026-10-14-release/`) for Original 10/20-step, official BF16 Turbo (`12.07 s` warm), and the faster mixed-precision FP16 Turbo candidate (`7.63 s` warm) rejected due to a reproducible storefront typography regression (`BREAD` → `BRIEAD`).
-3. **v0.3.0 / v0.4.0 Original Baseline (below, `results/2026-10-11/`):** Prompt-to-image timings and same-fixture cross-implementation denoising comparisons against `iris3b-mlx-optimized` and upstream PyTorch BF16 autocast.
+```sh
+mkdir -p runs
+run=$(mktemp -d runs/benchmark.XXXXXXXX)
+HF_HUB_OFFLINE=1 python scripts/benchmark.py --checkpoint iris-3b \
+  --size 1024x1024 --steps 20 --seed 0 --repeats 3 --profile --out "$run/original.json"
+HF_HUB_OFFLINE=1 python scripts/profile_generation.py --checkpoint iris-3b/turbo \
+  --seed 0 --repeats 3 --out "$run/turbo"
+```
+
+- **Timing.** Alternate baseline and candidate in fresh processes (ABBA, then BAAB).
+  Hold seeds, prompts, sizes and weights fixed. Report sample counts, medians, ranges,
+  peak process memory and live MPS allocation after unload. Separate first requests,
+  repeated prompts and changed prompts. The first repeat includes cold setup.
+- **Scope.** Use `scripts/denoise_fixture.py` for saved conditioning and noise.
+  This excludes text encoding. Use the real encoder for end-to-end claims.
+- **Quality.** Use [the fixed prompts](prompts.json). Compare step velocities against
+  FP32 and complete generations across multiple prompts and seeds with
+  `scripts/precision_study.py` or `scripts/compare_runs.py`. Check typography
+  (`sign-bread`, seed 1), faces and hands. Keep the holdout separate from tuning.
+
+## Historical results
+
+These M5 sessions had different GPU load and swap conditions. Compare variants within
+each session. Measure a fresh baseline before making claims about current code.
+
+| Session | Evidence |
+| --- | --- |
+| [v0.6.0 release audit](optimization-2026-10-18.md#independent-release-audit--2026-10-19) | Turbo with real Qwen, Original, CLI startup and exactness checks. Raw audit captures are external. |
+| [v0.5.0 release](release-0.5.0.md) | Original and Turbo, including the rejected FP16 candidate and [raw results](results/2026-10-14-release/) |
+| [October 11](results/2026-10-11/) | Original pipeline and saved-fixture comparisons below. [Historical commands](results/2026-10-11/commands.sh) predate output overwrite protection. |
+
+Hardware and software for these sessions were an M5 MacBook Pro (24 GiB, 10-core GPU),
+macOS 27.0.1, Python 3.14.8, PyTorch 2.14.1 and Transformers 5.19.0 on AC power.
 
 Pinned checkpoints across sessions: Original `speridlabs/iris-3b` @ `7445443` (SHA-256 `a90e1f4c197bac8491f82078def68884b6a3527ea7fc97a693e3e367372aa80f`), Official Turbo @ `adc05b9` (SHA-256 `7148dbba3117567e34c86fadaae6e10325feb2c0ff3f43fe4938c15c75b356e1`), and `Qwen/Qwen3-VL-4B-Instruct` @ `ebb281e`.
 
@@ -47,30 +81,32 @@ Warm denoising only (shared Qwen3-VL states and `default_rng(42)` noise at `1024
 
 *(Note: Upstream default Mac FP32 required ~20 GiB and swapped heavily on 24 GiB RAM—346 s at 10 steps and 2940 s at 100 steps in an isolated run—so it is not used as a controlled speedup denominator.)*
 
-## Summary of Rejected & Deferred Optimization Candidates
+[Latency](../assets/benchmarks/latency.svg) · [Memory](../assets/benchmarks/memory.svg) · [Startup](../assets/benchmarks/startup.svg)
 
-The candidates below were implemented, measured, and rejected so production preserves numerical and visual integrity (additional v0.6.0 micro-experiments are listed in [`optimization-2026-10-18.md`](./optimization-2026-10-18.md#rejected-inconclusive-or-deferred)):
+### Original image quality
 
-| Candidate | Outcome & Reason for Rejection |
+Against upstream FP32, eight 512 × 512 generations at 100 steps used the same CPU
+noise and saved text states (six development prompts and two holdouts).
+
+| Path | Mean NRMSE | Median NRMSE | Mean LPIPS |
+| --- | ---: | ---: | ---: |
+| Upstream BF16 autocast | 25.4% | 21.7% | 0.162 |
+| Metal FP16 trunk, BF16 adapter and pixel head, FP32 norms and residuals | 8.8% | 5.7% | 0.025 |
+| Metal BF16 trunk | 9.2% | 7.7% | 0.030 |
+
+![Separate 1024 × 1024 example with differences from FP32 amplified eightfold](../assets/metal/precision-difference.jpg)
+
+## Rejected and deferred experiments
+
+See also the [v0.6.0 experiments](optimization-2026-10-18.md#rejected-inconclusive-or-deferred).
+
+| Candidate | Reason |
 | --- | --- |
-| **Mixed-precision FP16 Metal forward for Turbo** | Reduced warm 4-step time (`12.16 s → 7.63 s`) and peak memory (`10.02 → 7.92 GiB`) with closer mean LPIPS to FP32 (`0.0325` vs. `0.0785`), but misspelled `FRESH BREAD` as `FRESH BRIEAD` on storefront seed 1 (FP32 attention doubled time to ~13.9 s without fixing spelling). Restored official BF16 recipe ([details](./release-0.5.0.md#quality-review)). |
-| **CFG difference reuse & CFG interval `(0, 0.95)`** | Skipped unconditional branches on 3–8 steps, but caused critical typography regressions on `sign-bread` seed 1 (`BIREAD` extra glyph and duplicate garbled signage). Rejected and removed from runtime. |
-| **Middle-block shadow activation reuse (blocks 2–21)** | Fresh-shadow diagnostics across thresholds `.01 / .03 / .05` yielded `0` eligible cache hits at 10 and 20 steps (reconstruction relative error `0.056–0.536`). Removed. |
-| **Exact 65,536-entry BF16 GELU lookup table (128 KiB)** | Bitwise-identical across all 65,536 BF16 patterns (including `±0`, subnormals, `±Inf`, `NaN`) and 24 PiT rollout checks, but paired AB/BA medians were neutral/slightly negative (`-0.22 s` at 10 steps, `-0.59 s` at 20 steps) within thermal noise. Reverted. |
-| **Fixed 64 / 128 / 256 token adapter buckets** | Cut standalone B2 text-adapter median (`163 ms → 38 ms`), but failed the `rtol=1e-2, atol=1e-2` native `1024²` velocity gate (`max diff 0.047–0.063`). Reverted; full-length adapted conditioning cache retained instead (`192 ms → 0.37 ms` on cache hit). |
-| **Asynchronous / byte-windowed DiT tensor loading** | Increased 3-process median load time (`6.87 s → 7.52 s` per-tensor events; `6.84 s → 7.10 s` byte-windowed). Reverted to synchronous CPU→MPS FP32 transfer followed by GPU cast. |
-| **Uncached Qwen system-prefix KV cache (~4.65 MiB)** | Deferred: layer compute totals only `0.16–0.19 s` per uncached prompt while weight streaming/transfer accounts for `1.37–2.55 s`. Single-layer nonblocking MPS streaming and local immutable Hub snapshot resolution (`0.98 ms → 0.29 ms`) were retained. |
-| **Native `F.rms_norm` replacement** | Faster on isolated shapes, but altered BF16 rounding (max abs diff up to `0.022`). Rejected at the numerical gate; v0.6.0 instead fuses only the elementwise tail while keeping PyTorch's exact `rsqrt(mean(x²) + eps)` reduction. |
-
-## Reproducing Benchmarks
-
-Ensure the GPU is idle (`ioreg -r -d 1 -w 0 -c IOAccelerator | grep "Device Utilization"`) and the system is not swapping before timing:
-
-```bash
-pip install -e ".[dev]"
-python scripts/benchmark.py --size 1024x1024 --steps 20 --repeats 3 --profile --out run.json
-python scripts/denoise_fixture.py fixture.npz --steps 20 --repeats 2
-python scripts/denoise_fixture.py fixture.npz --steps 20 --repeats 2 --reference autocast
-python scripts/plot_benchmarks.py benchmarks/results/2026-10-11 --assets assets/benchmarks
-python scripts/plot_release_benchmarks.py benchmarks/results/2026-10-14-release
-```
+| [FP16 Turbo](release-0.5.0.md#quality-review) | Faster with better mean LPIPS, but misspelled FRESH BREAD on seed 1. |
+| CFG difference reuse or interval (0, 0.95) | Skipped 3–8 unconditional passes and damaged sign text. |
+| Reuse of blocks 2–21 | No cache hits at thresholds 0.01, 0.03 or 0.05 over 10 and 20 steps. |
+| BF16 GELU lookup | Exact for all 65,536 patterns. Timing differences stayed within noise. |
+| Adapter buckets of 64, 128 or 256 tokens | Reduced adapter time from 163 to 38 ms but failed the 1024² velocity check (maximum difference 0.047–0.063). |
+| Asynchronous or windowed DiT loading | Median load time rose from 6.87 to 7.52 s or 6.84 to 7.10 s. |
+| Qwen system-prefix cache | Deferred. Streaming took 1.37–2.55 s, layer compute only 0.16–0.19 s. |
+| Native RMSNorm | Changed BF16 rounding by up to 0.022. The v0.6.0 kernels preserved the reduction. |

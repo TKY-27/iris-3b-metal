@@ -1,17 +1,11 @@
-# Exactness-first optimization — 2026-10-18
+# v0.6.0 optimization study — 2026-10-18
 
-Implementation on top of `1bf1d73` (v0.5.0). Captured results were bit-identical
-to the unchanged source; this record lists the
-evidence, the measured effect and what was rejected. Raw results, tools and the
-source-only baseline snapshot (with SHA-256 manifest) are outside the
-repository in `iris-opt-20261018/` next to the checkout.
-
-The independent release audit found two limitations in the original wrapper:
-it injected saved Qwen states even for the first request, and replacing those
-tensors before every repetition invalidated the adapted-text cache. Thus
-"cold" below excludes text encoding, and the repeated runs did not establish
-cross-request cache hits. The release audit repeats both checks with preserved
-fixture tensors and separately measures requests with the real text encoder.
+The baseline was v0.5.0 (`1bf1d73`). For pipeline latency use the
+[October 19 audit](#independent-release-audit--2026-10-19). The initial wrapper
+injected saved Qwen states even on cold requests and replaced tensors between
+requests, invalidating the adapted-text cache. Its timing tables below exclude
+text encoding and cannot establish cross-request cache hits. Raw captures and
+the baseline manifest were stored outside this repository.
 
 ## Environment and conditions
 
@@ -22,20 +16,11 @@ NumPy 2.5.3, no MPS or PyTorch environment variables, AC power, Low Power Mode
 off, no thermal warning. Checkpoints: Original `a90e1f4c…` @ `7445443`, Turbo
 `7148dbba…` @ `adc05b9`, Qwen @ `ebb281e`, all local.
 
-The machine was not quiet. Two Unity editors (about 12 GiB together), Chrome
-and the Claude app stayed open; system swap grew from 5.6 to 20.5 GiB and most
-model processes recorded hundreds of thousands of swap-outs. Midway, Metal
-shared events began failing system-wide (`encodeSignalEvent` received a nil
-event in a three-line fresh process), so later full-request runs replaced
-`StepReporter`'s MPS events with immediate progress reports in **both** trees.
-That changes no arithmetic. Timing conclusions rely on paired, alternating
-runs; absolute times are not comparable with earlier records.
-
-Later the same day the Unity editors were closed (swap 2.2–8 GiB; Chrome and
-the Claude app still open) and MPS events worked again. The full Python suite
-then passed with MPS (496 tests, including the two event-dependent text
-tests), and the Original and Turbo runs marked "with events" below used the
-unmodified `StepReporter`.
+During the first runs, swap grew from 5.6 to 20.5 GiB. When Metal shared
+events failed system-wide, both variants used immediate progress reports
+in place of `StepReporter` events. Runs marked “with events” used the
+unmodified reporter after memory pressure subsided (2.2–8 GiB swap).
+The full suite then passed on MPS (496 tests). Compare only paired runs.
 
 ## Exactness
 
@@ -46,7 +31,7 @@ candidate, with imported module paths checked:
 | Workload | Result |
 |---|---|
 | A/A: baseline twice, Turbo fox/storefront seed 1/portrait and Original 10-step fox/storefront | identical; pixels match the historical official Turbo hashes (`bf9f0d31…`, `e478e758…`) |
-| Turbo, 3 fixtures × 2 requests (second request uses the new cross-request cache) | all 4 step outputs, pre-clamp sample, pixels and metadata identical |
+| Turbo, 3 fixtures × 2 requests | all 4 step outputs, pre-clamp sample, pixels and metadata identical |
 | Original 10 steps (CFG batch 2), 2 fixtures × 2 requests | all 10 step outputs, pre-clamp sample, pixels and metadata identical |
 | Turbo at 512², 768×1024, 1024², 1024×768, 1280×768, 640², 896×1152 | pixels identical |
 | Restoration 1024² → 4096² (49 tiles), 384×512 (6 tiles, colour fix on and off); depth | identical |
@@ -212,20 +197,14 @@ directory; the release report records the final artifact identities.
 
 ### Gallery layout regression
 
-On the same M5, a 640 × 591 pt gallery with five entries repeatedly alternated
-between 592 and 575 pt content widths as the legacy scrollbar appeared and
-disappeared. This changed card heights and reversed whether scrolling was
-needed. With inference idle and background animation disabled, the old app
-recorded 57,421 content-size changes in 23.79 seconds and a 97.8% CPU sample.
-Main-thread samples showed SwiftUI layout and hover hit-testing.
+With five entries in a 640 × 591 pt window, the legacy scrollbar repeatedly
+changed the gallery width between 592 and 575 pt. The resulting card heights
+toggled the need for scrolling. The idle app recorded 57,421 content-size
+changes in 23.79 seconds with animation off and a 97.8% CPU sample.
 
-The gallery now derives its width outside the scroll view and reserves the
-native legacy-scroller gutter. The same fixture settled after 25 startup
-geometry events; no further size oscillation occurred with animation enabled.
-An idle CPU sample was 0.0%. These samples diagnose a layout loop, not a
-statistical CPU benchmark. Scrolling, keyboard selection, Quick Look, details
-panel toggling and a two-image stand-in-engine batch were exercised. The
-background shader and its pointer interaction are unchanged. All 93 macOS
-tests passed. A new same-process accessibility geometry test could not read
-SwiftUI's card frames and was not retained; the real-window reproduction is
-the direct regression evidence.
+Reserving the native scrollbar gutter outside the scroll view stabilized
+the same window after 25 startup events with animation on. The idle sample
+was 0.0% CPU. These samples diagnose the layout loop. Verification included
+scrolling, keyboard selection, Quick Look, inspector toggling, a two-image
+stand-in batch and 93 macOS tests. The layout check remains manual because
+the accessibility test could not read SwiftUI card frames.

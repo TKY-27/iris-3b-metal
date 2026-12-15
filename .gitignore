@@ -1,17 +1,36 @@
-# python
+# Python environments, builds and checks
+.venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
 build/
 dist/
-.venv/
-
-# tooling
 .ruff_cache/
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
 uv.lock
 
-# run outputs, weights and data (root-level dirs only; src/iris3b/data is code)
+# Local tools and credentials
+.DS_Store
+.idea/
+.vscode/
+xcuserdata/
+DerivedData/
+.cache/
+.env
+.env.*
+!.env.example
+/.claude/
+/.codex/
+/.cursor/
+
+# Local experiments and temporary datasets
+/.scratch/
+/.staging-iris-*/
+/tmp????????/
+/runs/
 /output/
 /depth/
 /upscaled/
@@ -20,22 +39,10 @@ uv.lock
 /exported/
 /checkpoints/
 /data/
+/iris-3b
 wandb/
 *.pth
 *.pt
 *.safetensors
 *.tar
 wids-meta.json
-
-# os / editor
-.DS_Store
-.idea/
-.vscode/
-
-# local model checkpoint
-/iris-3b
-/.scratch/
-/runs/
-
-# Xcode per-user state
-xcuserdata/

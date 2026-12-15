@@ -1,76 +1,55 @@
 # Contributing
 
-Bug reports, measurements on other Macs and focused pull requests are welcome.
-For a larger change, open an issue first so the approach can be agreed before
-you spend time on it.
+For a bug, include the commit or release, Mac model, memory, macOS and Python versions,
+a minimal reproduction, and expected and observed behavior. Remove private prompts,
+paths and image metadata. [Report security issues privately](SECURITY.md).
 
-## Setup
+## Python
 
-```bash
-git clone https://github.com/TKY-27/iris-3b-metal && cd iris-3b-metal
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"          # use ".[train,dev]" for upstream training tests
+From the repository root, use Python 3.11 or later. CI runs the engine suite on 3.11
+and the full suite on 3.14.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+ruff check .
+ruff format --check .
+HF_HUB_OFFLINE=1 python -m pytest -q tests/test_metal_*.py tests/test_compare_runs.py
 ```
 
-## Checks
+For the full suite, including upstream training tests, install the training dependencies.
 
-CI runs Ruff, Python tests and macOS app checks on every pull request. With the
-`dev` extra, run Ruff and the engine and interface suite:
-
-```bash
-ruff check . && ruff format --check .
-pytest tests/test_metal_*.py tests/test_compare_runs.py
+```sh
+python -m pip install -e ".[train,dev]"
+HF_HUB_OFFLINE=1 python -m pytest -q
 ```
 
-The full Python suite includes the upstream training tests and needs the
-`train` extra:
+Tests use tiny random models. CI sets `IRIS_SKIP_GPU_TESTS=1` on virtual GPUs.
+Leave it unset locally on Apple Silicon to exercise the Metal kernels.
 
-```bash
-pip install -e ".[train,dev]"
-pytest
-```
+## macOS app
 
-The app checks used in CI are:
+With Xcode 27, open `apps/macos/Iris.xcodeproj`. For manual testing, run
+`python apps/macos/fake_engine.py --port 8790` and set the scheme's launch arguments
+to `-enginePort 8790 -libraryRoot /tmp/iris-dev`. This keeps test images separate.
+The stand-in uses the HTTP server with CPU substitutes for the models.
 
-```bash
+```sh
 cd apps/macos
 xcodebuild test -project Iris.xcodeproj -scheme Iris -destination platform=macOS CODE_SIGNING_ALLOWED=NO
 xcodebuild build -project Iris.xcodeproj -scheme Iris -configuration Release CODE_SIGNING_ALLOWED=NO
 ```
 
-The tests use tiny randomly initialized models and need neither the
-checkpoints nor a network connection. The tests that run kernels on the GPU
-need an Apple Silicon GPU; CI skips them with `IRIS_SKIP_GPU_TESTS=1`, because
-GitHub's macOS runners only have a virtual GPU, so run them locally.
-
-For the macOS app, `python apps/macos/fake_engine.py` serves the real HTTP API
-over CPU stand-ins, so the app can be worked on without a GPU or model
-downloads. Launch development builds with
-`--args -libraryRoot /tmp/iris-dev -enginePort 8790` to keep them away from
-your own library. The Xcode project is generated from `apps/macos/project.yml`
-with [XcodeGen](https://github.com/yonaskolb/XcodeGen) and is checked into the
-repository. If project settings change, update both files or regenerate the
-project.
-
-## Changes to the engine
-
-- **Image quality comes first.** A change to precision, kernels or the
-  sampler needs evidence: per-step velocity error against the FP32 forward
-  and complete generations compared with `scripts/compare_runs.py` or
-  `scripts/precision_study.py`. One 100-step image is not enough; trajectories
-  amplify small differences differently per prompt.
-- **Speed claims need controlled measurements.** Check that the GPU is idle
-  (`ioreg -r -d 1 -w 0 -c IOAccelerator | grep "Device Utilization"`) and
-  that the Mac is not swapping, alternate the order of the variants, and
-  report medians over several runs with `scripts/benchmark.py` or
-  `scripts/denoise_fixture.py`. A laptop's speed drifts by about 10% as it
-  warms up.
-- Keep `src/iris3b/` (the upstream code) close to upstream; changes there
-  should fix a real problem and be listed in `NOTICE`.
+See [CI](.github/workflows/ci.yml) for the additional stand-in integration test.
+When changing project settings, update `project.yml` and regenerate the checked-in
+project with [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ## Pull requests
 
-Keep each pull request to one change, with tests where behavior changes and
-documentation that matches. Do not commit checkpoints, generated images,
-benchmark runs or local paths. By contributing you agree that your
-contribution is licensed under the Apache License 2.0.
+Keep each change focused. Include regression tests for behavior changes and update
+the affected docs. Record changes to upstream code in [NOTICE](NOTICE).
+For performance work, include [paired measurements and quality checks](benchmarks/README.md).
+Leave checkpoints, local runs and generated images out of the diff.
+
+Contributions are licensed under [Apache 2.0](LICENSE).
