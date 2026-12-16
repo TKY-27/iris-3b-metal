@@ -6,6 +6,7 @@ import math
 import os
 import struct
 import sys
+import threading
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,27 @@ from iris3b.models.dit import IrisDiT
 
 _PREFETCH_TENSORS = 8
 _STAGING_BYTES = 256 << 20
+_ORIG_TENSOR_TO = torch.Tensor.to
+
+
+def _shared_mps_host_view(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Allocate an MPS tensor and return ``(mps_tensor, cpu_alias)`` backed by the same
+    ``MTLStorageModeShared`` buffer, or ``None`` if host aliasing is unavailable."""
+    if device.type != "mps" or not hasattr(torch.mps, "_host_alias_storage"):
+        return None
+    if math.prod(shape) == 0:
+        return torch.empty(shape, dtype=dtype, device=device), torch.empty(shape, dtype=dtype, device="cpu")
+    try:
+        mps_tensor = torch.empty(shape, dtype=dtype, device=device)
+        alias = torch.mps._host_alias_storage(mps_tensor.untyped_storage())
+        cpu_alias = torch.empty((), dtype=dtype, device="cpu").set_(
+            alias, mps_tensor.storage_offset(), mps_tensor.size(), mps_tensor.stride()
+        )
+    except (AttributeError, RuntimeError):
+        return None
+    return mps_tensor, cpu_alias
 
 
 class TensorInfo(NamedTuple):
@@ -159,6 +181,89 @@ def load_weights(
                 if raise_if_cancelled is not None:
                     raise_if_cancelled()
                 state[key] = read(key).to(device)
+        elif torch.Tensor.to is _ORIG_TENSOR_TO and hasattr(torch.mps, "_host_alias_storage"):
+            # Ensure recycled pooled MTLBuffers are idle before CPU threads write into them.
+            torch.mps.synchronize()
+            worker_local = threading.local()
+            max_cached_stage = max(1, _STAGING_BYTES // 4)
+
+            def read_direct(info: TensorInfo, target: torch.dtype, cpu_alias: torch.Tensor) -> None:
+                nbytes = info.numel * info.dtype.itemsize
+                if nbytes == 0:
+                    return
+                if info.dtype == target:
+                    read_into(fd, info.offset, cpu_alias)
+                    return
+                if nbytes <= max_cached_stage:
+                    buf = getattr(worker_local, "buf", None)
+                    if buf is None or buf.numel() < nbytes:
+                        buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+                        worker_local.buf = buf
+                    raw = buf[:nbytes].view(info.dtype).view(info.shape)
+                else:
+                    raw = torch.empty(info.shape, dtype=info.dtype, device="cpu")
+                read_into(fd, info.offset, raw)
+                cpu_alias.copy_(raw)
+
+            pending = deque()
+            staged = 0
+            index = 0
+            view = mps_dst = cpu_alias = future = result = None
+            pool = ThreadPoolExecutor(max_workers=4)
+            try:
+                for key in keys:
+                    if raise_if_cancelled is not None:
+                        raise_if_cancelled()
+                    while index < len(keys) and len(pending) < _PREFETCH_TENSORS:
+                        name = keys[index]
+                        info = header[name]
+                        target = linear.get(name, torch.float32)
+                        stage_size = 0 if info.dtype == target else info.numel * info.dtype.itemsize
+                        if pending and stage_size and staged + stage_size > _STAGING_BYTES:
+                            break
+                        view = _shared_mps_host_view(info.shape, target, device)
+                        if view is not None:
+                            mps_dst, cpu_alias = view
+                            view = None
+                            _rdadvise(fd, info.offset, info.numel * info.dtype.itemsize)
+                            pending.append(
+                                (
+                                    mps_dst,
+                                    cpu_alias,
+                                    pool.submit(read_direct, info, target, cpu_alias),
+                                    stage_size,
+                                )
+                            )
+                            mps_dst = cpu_alias = None
+                            staged += stage_size
+                        else:
+                            fallback_size = info.numel * (
+                                target.itemsize + (info.dtype.itemsize if info.dtype != target else 0)
+                            )
+                            if pending and staged + fallback_size > _STAGING_BYTES:
+                                break
+                            _rdadvise(fd, info.offset, info.numel * info.dtype.itemsize)
+                            pending.append((None, None, pool.submit(read, name), fallback_size))
+                            staged += fallback_size
+                        index += 1
+                    mps_dst, cpu_alias, future, size = pending.popleft()
+                    result = future.result()
+                    state[key] = mps_dst if mps_dst is not None else result.to(device)
+                    staged -= size
+                    mps_dst = cpu_alias = future = result = None
+                if raise_if_cancelled is not None:
+                    raise_if_cancelled()
+                torch.mps.synchronize()
+            except BaseException:
+                # Join active workers before dropping shared MTLBuffers, and clear partial state.
+                pool.shutdown(wait=True, cancel_futures=True)
+                view = mps_dst = cpu_alias = future = result = None
+                pending.clear()
+                state.clear()
+                raise
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+                pending.clear()
         else:
             pending = deque()
             staged = 0
