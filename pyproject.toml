@@ -13,6 +13,9 @@ dependencies = [
     "huggingface_hub>=0.26",
     "pillow>=12.3",
     "numpy>=1.26",
+    "pyyaml>=6.0",
+    "tokenizers>=0.20",
+    "tqdm>=4.66",
 ]
 
 [project.urls]
@@ -45,6 +48,12 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/iris3b", "src/iris_metal"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/iris3b", "src/iris_metal", "README.md", "UPSTREAM_README.md",
+    "LICENSE", "NOTICE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "pyproject.toml",
+]
 
 [tool.ruff]
 line-length = 110

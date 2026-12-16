@@ -617,6 +617,8 @@ def test_encode_text_pad_compaction_matches_uncompacted(adapter, k, device):
         handle.remove()
 
     expected_len = k + 1 if 300 - k >= 2 else 300
+    if device == "mps":
+        expected_len = max(9, expected_len)
     assert seen_lengths == [expected_len, 300]
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=1e-4, atol=1e-5)
 

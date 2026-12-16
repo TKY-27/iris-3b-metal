@@ -9,7 +9,7 @@ hidden layers over the caption and template suffix, zero-padded to
 - layers past the deepest selected hidden layer, the final norm and the vision
   tower are never loaded;
 - each layer's weights are read from the safetensors shards, used for every
-  prompt, and staged in two alternating slots on MPS.
+  prompt, and staged in three alternating shared slots on MPS.
 
 The arithmetic follows the transformers implementation in BF16: FP32
 RMSNorm statistics, BF16 linears, residuals and rotary products.
@@ -80,7 +80,9 @@ def _transformers_tokenizer_patched() -> bool:
         return False
     if not isinstance(mod, types.ModuleType):
         return True
-    auto = getattr(mod, "AutoTokenizer", None)
+    if "AutoTokenizer" not in mod.__dict__:
+        return False
+    auto = mod.__dict__["AutoTokenizer"]
     if auto is None:
         return True
     fp = getattr(auto, "from_pretrained", None)
@@ -429,15 +431,20 @@ class StreamingQwen3VLEncoder:
             return self._encode(texts, raise_if_cancelled)
         finally:
             try:
-                if self._buffers:
+                had_mps_buffers = bool(self._buffers) and self.device.type == "mps"
+                if had_mps_buffers:
                     # Also covers exceptions before the layer's completion event.
                     torch.mps.synchronize()
             finally:
                 self._sources.clear()
                 self._buffers.clear()
-                for reader in self._readers.values():
-                    reader.close()
-                self._readers.clear()
+                try:
+                    if had_mps_buffers:
+                        torch.mps.empty_cache()
+                finally:
+                    for reader in self._readers.values():
+                        reader.close()
+                    self._readers.clear()
 
     @torch.no_grad()
     def _encode(self, texts: list[str], raise_if_cancelled: Callable[[], None] | None) -> TextEncoding:
@@ -464,8 +471,8 @@ class StreamingQwen3VLEncoder:
                 self._buffers = [m for m, _ in views]
                 self._sources = [c for _, c in views]
             else:
-                views.clear()
                 zero_copy = False
+            views.clear()
         if not zero_copy:
             self._sources = [
                 torch.empty(size, dtype=self.dtype, device="cpu") for _ in range(2 if mps else 1)
@@ -552,8 +559,6 @@ class StreamingQwen3VLEncoder:
                         pending_ring.append(self._submit_layer_read(pool, next_idx))
                 for event in events:
                     event.synchronize()
-                self._buffers.clear()
-                self._sources.clear()
             else:
                 pending = None
                 for index in range(depth):
@@ -580,7 +585,6 @@ class StreamingQwen3VLEncoder:
                 if mps:
                     for event in events[:depth]:
                         event.synchronize()
-                    self._buffers.clear()
             if cold:
                 assert cache_dev is not None
                 cpu_buf = cache_dev.cpu()

@@ -23,6 +23,58 @@ from iris3b.models.dit import IrisDiT
 _PREFETCH_TENSORS = 8
 _STAGING_BYTES = 256 << 20
 _ORIG_TENSOR_TO = torch.Tensor.to
+_META_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _fast_meta_init():
+    """Skip initializers immediately overwritten by assign=True, only on this thread."""
+    with _META_LOCK:
+        # DeviceContext caches the original factory functions on its first dispatch.
+        with torch.device("meta"):
+            torch.empty(0)
+        owner = threading.get_ident()
+        linear, conv = nn.Linear.reset_parameters, nn.Conv2d.reset_parameters
+        initialize, randn = IrisDiT.initialize_weights, torch.randn
+
+        def reset_linear(module):
+            if threading.get_ident() != owner or not module.weight.is_meta:
+                return linear(module)
+
+        def reset_conv(module):
+            if threading.get_ident() != owner or not module.weight.is_meta:
+                return conv(module)
+
+        def initialize_weights(module):
+            if threading.get_ident() != owner or not module.s_embedder.proj.weight.is_meta:
+                return initialize(module)
+
+        def random_normal(*size, **kw):
+            if threading.get_ident() == owner and torch.empty(0, device=kw.get("device")).is_meta:
+                kw.pop("generator", None)
+                return torch.empty(*size, **kw)
+            return randn(*size, **kw)
+
+        try:
+            nn.Linear.reset_parameters = reset_linear
+            nn.Conv2d.reset_parameters = reset_conv
+            IrisDiT.initialize_weights = initialize_weights
+            torch.randn = random_normal
+            yield
+        finally:
+            nn.Linear.reset_parameters = linear
+            nn.Conv2d.reset_parameters = conv
+            IrisDiT.initialize_weights = initialize
+            torch.randn = randn
+
+
+def _nocache(fd: int) -> None:
+    # One-shot weights should not displace the repeatedly streamed Qwen shards.
+    if sys.platform == "darwin":
+        import fcntl
+
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(fd, 48, 1)  # F_NOCACHE
 
 
 def _shared_mps_host_view(
@@ -147,6 +199,31 @@ def linear_dtypes(model: nn.Module, trunk: torch.dtype) -> dict[str, torch.dtype
     }
 
 
+def _direct_reader(fd: int):
+    """Each worker casts at most one quarter of the staging budget at a time."""
+    local = threading.local()
+
+    # The caller may create inference tensors. Thread-pool workers do not inherit that mode.
+    @torch.inference_mode()
+    def read_direct(info: TensorInfo, target: torch.dtype, cpu_alias: torch.Tensor) -> None:
+        if info.dtype == target:
+            read_into(fd, info.offset, cpu_alias)
+            return
+        chunk = max(1, _STAGING_BYTES // (4 * info.dtype.itemsize))
+        dst = cpu_alias.reshape(-1)
+        for start in range(0, info.numel, chunk):
+            count = min(info.numel - start, chunk)
+            nbytes = count * info.dtype.itemsize
+            buf = getattr(local, "buf", None)
+            if buf is None or buf.numel() < nbytes:
+                buf = local.buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+            raw = buf[:nbytes].view(info.dtype)
+            read_into(fd, info.offset + start * info.dtype.itemsize, raw)
+            dst[start : start + count].copy_(raw)
+
+    return read_direct
+
+
 def load_weights(
     model: nn.Module,
     path: str | Path,
@@ -165,6 +242,7 @@ def load_weights(
     linear = linear_dtypes(model, dtype)
     state = {}
     with open(path, "rb") as file:
+        _nocache(file.fileno())
         header = read_header(file)
         keys = sorted(header, key=lambda key: header[key].offset)
         fd = file.fileno()
@@ -184,27 +262,7 @@ def load_weights(
         elif torch.Tensor.to is _ORIG_TENSOR_TO and hasattr(torch.mps, "_host_alias_storage"):
             # Ensure recycled pooled MTLBuffers are idle before CPU threads write into them.
             torch.mps.synchronize()
-            worker_local = threading.local()
-            max_cached_stage = max(1, _STAGING_BYTES // 4)
-
-            def read_direct(info: TensorInfo, target: torch.dtype, cpu_alias: torch.Tensor) -> None:
-                nbytes = info.numel * info.dtype.itemsize
-                if nbytes == 0:
-                    return
-                if info.dtype == target:
-                    read_into(fd, info.offset, cpu_alias)
-                    return
-                if nbytes <= max_cached_stage:
-                    buf = getattr(worker_local, "buf", None)
-                    if buf is None or buf.numel() < nbytes:
-                        buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-                        worker_local.buf = buf
-                    raw = buf[:nbytes].view(info.dtype).view(info.shape)
-                else:
-                    raw = torch.empty(info.shape, dtype=info.dtype, device="cpu")
-                read_into(fd, info.offset, raw)
-                cpu_alias.copy_(raw)
-
+            read_direct = _direct_reader(fd)
             pending = deque()
             staged = 0
             index = 0
@@ -312,6 +370,70 @@ def load_dit(
     raise_if_cancelled: Callable[[], None] | None = None,
 ) -> IrisDiT:
     """The text-to-image model of a released checkpoint directory."""
-    with torch.device("meta"):
+    with _fast_meta_init(), torch.device("meta"):
         model = IrisDiT(cfg.model)
     return load_weights(model, Path(checkpoint) / "model.safetensors", device, dtype, raise_if_cancelled)
+
+
+@contextlib.contextmanager
+def begin_async_load_dit(
+    checkpoint: str | Path,
+    cfg: Config,
+    device: torch.device,
+    dtype: torch.dtype = torch.float16,
+    raise_if_cancelled: Callable[[], None] | None = None,
+):
+    """Yield a main-thread finalizer, or None for the bounded sequential fallback.
+
+    Keep both owners of every shared allocation alive until all writes stop,
+    including when the caller abandons the load during prompt encoding.
+    """
+    if (
+        device.type != "mps"
+        or torch.Tensor.to is not _ORIG_TENSOR_TO
+        or not hasattr(torch.mps, "_host_alias_storage")
+    ):
+        yield None
+        return
+    with _fast_meta_init(), torch.device("meta"):
+        model = IrisDiT(cfg.model)
+    linear = linear_dtypes(model, dtype)
+    state, aliases, pending = {}, {}, []
+    with open(Path(checkpoint) / "model.safetensors", "rb") as file:
+        fd = file.fileno()
+        _nocache(fd)
+        header = read_header(file)
+        read_direct = _direct_reader(fd)
+        torch.mps.synchronize()
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            for name, info in sorted(header.items(), key=lambda item: item[1].offset):
+                if raise_if_cancelled is not None:
+                    raise_if_cancelled()
+                target = linear.get(name, torch.float32)
+                pair = _shared_mps_host_view(info.shape, target, device)
+                if pair is None:
+                    state.clear()
+                    aliases.clear()
+                    yield None
+                    return
+                state[name], aliases[name] = pair
+                del pair
+            for name in aliases:
+                pending.append(pool.submit(read_direct, header[name], aliases[name].dtype, aliases[name]))
+
+            def finish():
+                for future in pending:
+                    future.result()
+                if raise_if_cancelled is not None:
+                    raise_if_cancelled()
+                torch.mps.synchronize()
+                model.load_state_dict(state, strict=True, assign=True)
+                return model.eval().requires_grad_(False)
+
+            yield finish
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+            pending.clear()
+            aliases.clear()
+            state.clear()

@@ -1,6 +1,8 @@
 """Text-to-image generation with Iris-3B on an Apple GPU."""
 
 import gc
+import itertools
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ from PIL import Image
 from iris3b.flow.solver import FlowDPMSolver
 from iris3b.models.dit import IrisDiT
 from iris3b.sampling import generate_few_step
-from iris_metal.loading import load_config, load_dit
+from iris_metal.loading import begin_async_load_dit, load_config, load_dit
 from iris_metal.model import MetalIris, require_finite
 from iris_metal.text import StreamingQwen3VLEncoder
 from iris_metal.turbo import (
@@ -24,6 +26,34 @@ from iris_metal.turbo import (
 )
 
 Encoding = tuple[torch.Tensor, torch.Tensor]  # (states, mask)
+
+
+_ORIG_LOAD_DIT = load_dit
+
+
+class _Entry(tuple):
+    """Keep the (states, mask) interface, even for batches larger than the LRU."""
+
+    _serials = itertools.count()
+
+    def __new__(cls, pair):
+        entry = super().__new__(cls, pair)
+        entry.serial = next(cls._serials)
+        return entry
+
+
+class _Encodings(OrderedDict):
+    def __setitem__(self, key, pair):
+        super().__setitem__(key, _Entry(pair))
+
+
+class TextCache:
+    """CPU prompt state shared by compatible pipelines on the serial GPU worker."""
+
+    def __init__(self):
+        self.encoder: StreamingQwen3VLEncoder | None = None
+        self.encodings = _Encodings()
+        self.key = None
 
 
 def release_memory() -> None:
@@ -112,7 +142,12 @@ class IrisPipeline:
     ADAPTED_CACHE_SIZE = 4
 
     def __init__(
-        self, checkpoint: str | Path, device: str = "mps", attention_dtype: torch.dtype = torch.float16
+        self,
+        checkpoint: str | Path,
+        device: str = "mps",
+        attention_dtype: torch.dtype = torch.float16,
+        *,
+        text_cache: TextCache | None = None,
     ):
         self.checkpoint = Path(checkpoint)
         self.cfg = load_config(self.checkpoint)
@@ -121,12 +156,27 @@ class IrisPipeline:
         self.last_metadata: dict | None = None
         self.device = torch.device(device)
         self.attention_dtype = attention_dtype
-        self._text_encoder: StreamingQwen3VLEncoder | None = None
+        self.text_cache = text_cache if text_cache is not None else TextCache()
+        key = (self.cfg.text_encoder, self.device)
+        if self.text_cache.key is not None and self.text_cache.key != key:
+            raise ValueError("shared text cache requires the same text encoder and device")
+        self.text_cache.key = key
         self._engine: MetalIris | torch.nn.Module | None = None
-        self._encodings: dict[str, Encoding] = {}
         self._adapted: dict[tuple[str, ...], tuple[tuple, torch.Tensor]] = {}
         self._conditioning_identity: tuple | None = None
         self._cache_budget: int | None = None
+
+    @property
+    def _encodings(self):
+        return self.text_cache.encodings
+
+    @property
+    def _text_encoder(self):
+        return self.text_cache.encoder
+
+    @_text_encoder.setter
+    def _text_encoder(self, encoder):
+        self.text_cache.encoder = encoder
 
     @property
     def loaded(self) -> bool:
@@ -146,22 +196,39 @@ class IrisPipeline:
     def engine(self) -> MetalIris | torch.nn.Module:
         return self._load()
 
+    def _make_engine(self, dit):
+        attention = torch.bfloat16 if self.model == "turbo" else self.attention_dtype
+        return MetalIris(dit, attention_dtype=attention, release_folded=True)
+
     def _load(self, **cancel) -> MetalIris | torch.nn.Module:
         if self._engine is None:
             if self.model == "turbo":
-                dit = load_dit(self.checkpoint, self.cfg, self.device, dtype=torch.bfloat16, **cancel)
-                self._engine = MetalIris(dit, attention_dtype=torch.bfloat16, release_folded=True)
-            else:
-                dit = load_dit(self.checkpoint, self.cfg, self.device, **cancel)
-                self._engine = MetalIris(dit, attention_dtype=self.attention_dtype, release_folded=True)
+                cancel["dtype"] = torch.bfloat16
+            self._engine = self._make_engine(load_dit(self.checkpoint, self.cfg, self.device, **cancel))
         return self._engine
+
+    def _prepare(self, texts: list[str], **cancel):
+        if (
+            self._engine is None
+            and self.device.type == "mps"
+            and load_dit is _ORIG_LOAD_DIT
+            and any(text not in self._encodings for text in texts)
+        ):
+            dtype = torch.bfloat16 if self.model == "turbo" else torch.float16
+            with begin_async_load_dit(self.checkpoint, self.cfg, self.device, dtype, **cancel) as finish:
+                encodings = self.encode(texts, **cancel)
+                if finish is not None:
+                    self._engine = self._make_engine(finish())
+        else:
+            encodings = self.encode(texts, **cancel)
+        return encodings, self._load(**cancel)
 
     def encode(self, texts: list[str], **cancel) -> list[Encoding]:
         """Text-encoder ``(states, mask)`` of each text; missing ones are encoded in one pass.
         ``raise_if_cancelled``, if given, may stop the encoder between layers."""
         for text in texts:
             if text in self._encodings:
-                self._encodings[text] = self._encodings.pop(text)  # most recently used last
+                self._encodings.move_to_end(text)
         missing = list(dict.fromkeys(text for text in texts if text not in self._encodings))
         if missing:
             if self._text_encoder is None:
@@ -260,8 +327,8 @@ class IrisPipeline:
         # Inference-mode tensors have no version counter. Do not cache those:
         # their callers can mutate them inside inference_mode without a version.
         try:
-            versions = [(id(s), s._version, id(m), m._version) for s, m in encodings]
-        except RuntimeError:
+            versions = [(entry.serial, entry[0]._version, entry[1]._version) for entry in encodings]
+        except (RuntimeError, AttributeError):
             states, mask = (torch.cat(parts) for parts in zip(*encodings, strict=True))
             return adapt(states, mask)
         # A hit must retain the original batch shape, order and duplicate rows:
@@ -306,8 +373,7 @@ class IrisPipeline:
         negative_prompt = sample.negative_prompt if negative_prompt is None else negative_prompt
 
         guided = cfg_scale != 1.0
-        encodings = self.encode([*prompts, negative_prompt] if guided else prompts, **cancel)
-        engine = self._load(**cancel)
+        encodings, engine = self._prepare([*prompts, negative_prompt] if guided else prompts, **cancel)
         cond = self._conditioning(prompts, encodings[: len(prompts)], engine)
         uncond = (
             self._conditioning([negative_prompt], [encodings[-1]], engine).expand_as(cond) if guided else None
@@ -389,8 +455,7 @@ class IrisPipeline:
         # Preserve official BF16 linear weights + FP32 non-linear parameters on
         # the unified MetalIris engine (BF16 trunk + BF16 attention; FP16 failed
         # the release typography gate).
-        encodings = self.encode(prompts, **cancel)
-        model = self._load(**cancel)
+        encodings, model = self._prepare(prompts, **cancel)
         reporter = StepReporter(len(self.sigmas), on_step, self.device, **cancel)
         generator = torch.Generator().manual_seed(seed)
         noise = torch.randn(len(prompts), 3, height, width, generator=generator)

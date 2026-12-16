@@ -355,7 +355,7 @@ def task_main(task: str, argv: list[str]) -> None:
                 )
                 target = save_new(
                     target,
-                    functools.partial(result.save, format="PNG"),
+                    functools.partial(result.save, format="PNG", compress_level=3),
                     task_name(args.out, path.stem, "_x4"),
                 )
             else:
@@ -366,7 +366,7 @@ def task_main(task: str, argv: list[str]) -> None:
                 with tempfile.TemporaryDirectory(dir=args.out) as staging:
                     preview = Path(staging) / "depth.png"
                     array = Path(staging) / "depth.npy"
-                    depth_image(depth).save(preview)
+                    depth_image(depth).save(preview, compress_level=3)
                     np.save(array, depth)
                     names = _OutputNames(args.out)
                     if not names.reserve(target, (".npy",)):
@@ -506,13 +506,16 @@ def main(argv: list[str] | None = None) -> None:
             on_step=progress,
         )[0]
         path.parent.mkdir(parents=True, exist_ok=True)
+        png_options = (
+            {"pnginfo": png_info(image), "compress_level": 3} if path.suffix.lower() == ".png" else {}
+        )
         if args.output is not None:
-            image.save(path, pnginfo=png_info(image) if path.suffix.lower() == ".png" else None)
+            image.save(path, **png_options)
         else:  # another run may have taken the name while this one generated
             fmt = Image.registered_extensions()[path.suffix.lower()]
             path = save_new(
                 path,
-                functools.partial(image.save, format=fmt, pnginfo=png_info(image)),
+                functools.partial(image.save, format=fmt, **png_options),
                 numbered(Path("iris.png")),
             )
         print(f"\r{path}: {width}x{height}, {time.perf_counter() - start:.0f}s", file=sys.stderr)

@@ -14,7 +14,7 @@ from iris3b.config import inference_config
 from iris3b.downstream.depth import DepthPredictor, IrisDepth
 from iris3b.downstream.restoration import Restorer, tile_positions
 from iris3b.models.dit import IrisDiT
-from iris_metal.loading import load_weights
+from iris_metal.loading import _fast_meta_init, load_weights
 from iris_metal.model import MetalIris, require_finite
 
 TASK_FOLDERS = {"depth": "depth", "restoration": "upscaler"}
@@ -117,7 +117,7 @@ class MetalDepth(_CancellableTask, DepthPredictor):
     ):
         cfg, _, prompt = _read_export(export, "depth")
         self.device = torch.device(device)
-        with torch.device("meta"):
+        with _fast_meta_init(), torch.device("meta"):
             model = IrisDepth(cfg.model)
         load_weights(model, export / "model.safetensors", self.device, raise_if_cancelled=raise_if_cancelled)
         if raise_if_cancelled is not None:
@@ -163,7 +163,7 @@ class MetalRestorer(_CancellableTask, Restorer):
         if cfg.flow.prediction != "v":
             raise ValueError("the restorer expects a v-prediction parent")
         self.device = torch.device(device)
-        with torch.device("meta"):
+        with _fast_meta_init(), torch.device("meta"):
             model = IrisDiT(cfg.model)
         load_weights(model, export / "model.safetensors", self.device, raise_if_cancelled=raise_if_cancelled)
         if raise_if_cancelled is not None:

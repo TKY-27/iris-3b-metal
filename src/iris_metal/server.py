@@ -67,6 +67,7 @@ MAX_DEPTH_SIDE = 2048
 # without the budget, inputs may have at most 512 * 1024 pixels (at most 30 tiles at 4x within 4:1)
 MAX_UNBUDGETED_UPSCALE_PIXELS = 512 * 1024
 KEEP_FINISHED = 32
+MAX_FINISHED_BYTES = 256 * 1024 * 1024
 MAX_JOB_WAIT_S = 10  # each long poll holds a thread
 MAX_JOB_WAITERS = 16
 FINISHED = ("done", "failed", "cancelled")
@@ -199,7 +200,13 @@ class Models:
             if self.pipe is not None:
                 self.pipe.unload()
             if model not in self._generation:
-                self._generation[model] = self._load_generation(model)
+                pipe = self._load_generation(model)
+                if isinstance(pipe, IrisPipeline):
+                    for other in self._generation.values():
+                        if isinstance(other, IrisPipeline) and other.text_cache.key == pipe.text_cache.key:
+                            pipe.text_cache = other.text_cache
+                            break
+                self._generation[model] = pipe
             self.pipe = self._generation[model]
             if model == "original":
                 self._defaults = self.pipe.cfg.sample
@@ -397,9 +404,15 @@ class JobRunner:
             self.lock.notify_all()
         return job
 
-    def _evict_finished(self) -> None:
+    def _evict_finished(self, newest: Job) -> None:
+        # Queued cancellations can finish ahead of the running job.
+        self.jobs[newest.id] = self.jobs.pop(newest.id)
         finished = [j for j in self.jobs.values() if j.status in FINISHED]
-        for old in finished[: max(0, len(finished) - KEEP_FINISHED)]:
+        total = sum(len(job.png or b"") for job in finished)
+        for index, old in enumerate(finished[:-1]):
+            if len(finished) - index <= KEEP_FINISHED and total <= MAX_FINISHED_BYTES:
+                break
+            total -= len(old.png or b"")
             del self.jobs[old.id]
 
     def unload(self) -> bool:
@@ -416,7 +429,7 @@ class JobRunner:
                 job.work = None
                 self._pending.remove(job)
                 job.update(status="cancelled")
-                self._evict_finished()
+                self._evict_finished(job)
 
     def wait(self, job: Job, after: int, seconds: float) -> dict:
         """``job``'s summary once its revision is not ``after``, it has finished
@@ -483,7 +496,7 @@ class JobRunner:
                 seconds=time.perf_counter() - start,
                 status=status,
             )
-            self._evict_finished()
+            self._evict_finished(job)
 
 
 def download_params(body, catalog: dict) -> dict:
