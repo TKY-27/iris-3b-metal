@@ -115,6 +115,13 @@ def test_health_reports_engine_and_api_versions(server):
         "supported_models": ["original"],
         "loaded_model": "original",
         "max_job_wait_seconds": 10,
+        "constraints": {
+            "size_multiple": 16,
+            "min_side": 16,
+            "max_pixels": 4194304,
+            "trained_pixels": 1048576,
+            "max_upscale_aspect": 4,
+        },
     }
 
 
@@ -631,3 +638,125 @@ def test_cancel_during_preparation_stops_before_the_first_step():
     assert job.status == "cancelled" and job.step == 0
     assert time.perf_counter() - cancelled_at < 1
     assert pipe.prepared < 500
+
+
+@pytest.fixture
+def empty_hub(tmp_path, monkeypatch):
+    from iris_metal import cache
+
+    monkeypatch.setattr(cache, "__file__", str(tmp_path / "src/iris_metal/cache.py"))
+    monkeypatch.setattr(
+        cache, "try_to_load_from_cache", lambda repo, name, revision: str(tmp_path / repo / revision / name)
+    )
+    monkeypatch.setattr(cache.shutil, "disk_usage", lambda path: SimpleNamespace(free=100_000_000_000))
+    return tmp_path
+
+
+def test_model_catalog_and_dependency_ordered_download(server, empty_hub, monkeypatch):
+    import huggingface_hub
+
+    from iris_metal.turbo import TURBO_REVISION
+
+    pipe, base = server
+    calls = []
+
+    def download(repo, revision, allow_patterns, tqdm_class):
+        calls.append((repo, revision, allow_patterns))
+        root = empty_hub / repo / revision
+        root.mkdir(parents=True, exist_ok=True)
+        if repo.startswith("Qwen/"):
+            names = ["config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"]
+            (root / "model.safetensors.index.json").write_text(
+                '{"weight_map":{"weight":"model.safetensors"}}'
+            )
+        else:
+            (root / "turbo").mkdir()
+            names = allow_patterns
+        with tqdm_class(unit="B", total=100) as progress:
+            progress.update(100)
+        for name in names:
+            (root / name).write_text("data")
+        return str(root)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    status, body = request(base + "/v1/models")
+    assert status == 200 and not calls
+    assert all(not m["ready"] for m in json.loads(body)["models"])
+    status, body = request(base + "/v1/models/download", "POST", {"models": ["turbo", "qwen3_vl", "turbo"]})
+    assert status == 202
+    jid = json.loads(body)["id"]
+    result = wait_for(base, jid, "done")
+    assert result["kind"] == "download" and result["params"]["models"] == ["qwen3_vl", "turbo"]
+    assert result["model_id"] == "turbo" and result["bytes_done"] == result["bytes_total"] == 12
+    assert pipe.runner.jobs[jid].png is None and pipe.loaded
+    assert request(base + f"/v1/jobs/{jid}/image")[0] == 409
+    assert len(calls) == 2 and calls[0][0] == "Qwen/Qwen3-VL-4B-Instruct"
+    assert calls[1] == (
+        "speridlabs/iris-3b",
+        TURBO_REVISION,
+        ["turbo/config.yaml", "turbo/distill.yaml", "turbo/model.safetensors"],
+    )
+    models = json.loads(request(base + "/v1/models")[1])["models"]
+    assert {m["id"] for m in models if m["ready"]} == {"qwen3_vl", "turbo"}
+    _, body = request(base + "/v1/models/download", "POST", {"models": ["turbo"]})
+    wait_for(base, json.loads(body)["id"], "done")
+    assert len(calls) == 2
+
+
+def test_model_download_progress_and_cancel(server, empty_hub, monkeypatch):
+    import huggingface_hub
+
+    pipe, base = server
+    progress_seen = threading.Event()
+    resume = threading.Event()
+
+    def download(repo, revision, allow_patterns, tqdm_class):
+        with tqdm_class(unit="B", total=1000) as progress:
+            for _ in range(20):
+                progress.update(10)
+            progress_seen.set()
+            resume.wait(5)
+            progress.update(1)
+            pytest.fail("download continued after cancellation")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    status, body = request(
+        base + "/v1/models/download", "POST", {"models": ["turbo"], "include_dependencies": False}
+    )
+    assert status == 202
+    jid = json.loads(body)["id"]
+    try:
+        assert progress_seen.wait(5)
+        job = wait_for(base, jid, "running")
+        assert job["phase"] == "downloading" and job["model_id"] == "turbo"
+        assert 0 < job["bytes_done"] <= 200 and job["bytes_total"] == 1000
+        assert job["revision"] < 10
+        assert request(base + f"/v1/jobs/{jid}", "DELETE")[0] == 200
+    finally:
+        resume.set()
+    assert wait_for(base, jid, "cancelled")["error"] is None
+    assert pipe.runner.jobs[jid].png is None
+
+
+def test_model_download_validates_and_checks_missing_capacity(server, empty_hub, monkeypatch):
+    from iris_metal import cache
+
+    pipe, base = server
+    url = base + "/v1/models/download"
+    for body in (
+        [],
+        {},
+        {"models": []},
+        {"models": "turbo"},
+        {"models": [{}]},
+        {"models": ["bogus"]},
+        {"models": ["turbo"], "include_dependencies": 1},
+    ):
+        assert request(url, "POST", body)[0] == 400
+    monkeypatch.setattr(cache.shutil, "disk_usage", lambda path: SimpleNamespace(free=10_000_000_000))
+    status, body = request(url, "POST", {"models": ["turbo", "turbo"]})
+    assert (
+        status == 400 and "14.85 GB" in json.loads(body)["error"] and "10.00 GB" in json.loads(body)["error"]
+    )
+    assert request(url, "POST", {"models": ["x" * 65536]})[0] == 413
+    assert not pipe.runner.jobs

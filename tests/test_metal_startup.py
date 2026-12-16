@@ -329,3 +329,119 @@ def test_cancelled_load_bounds_cpu_staging_and_joins_workers(tmp_path, monkeypat
     assert error.traceback and all(ref() is None for ref in uploads)
     assert workers and all(not thread.is_alive() for thread in workers)
     assert all(p.is_meta for p in model.parameters())
+
+
+@pytest.mark.parametrize("length", [0, 2**26 + 1, 100])
+def test_safetensors_header_length_is_bounded(tmp_path, length):
+    path = tmp_path / "weights"
+    path.write_bytes(length.to_bytes(8, "little") + b"{}")
+    with path.open("rb") as file, pytest.raises(ValueError, match="length"):
+        loading.read_header(file)
+
+
+@pytest.mark.parametrize(
+    "dtype,shape,offsets",
+    [
+        ("I32", [1], [0, 4]),
+        ("F32", [-1], [0, 4]),
+        ("F32", [True], [0, 4]),
+        ("BF16", [1], [0, 4]),
+        ("F16", [2], [-1, 3]),
+        ("F32", [1], [1, 5]),
+        ("F32", [1], [4, 0]),
+    ],
+)
+def test_safetensors_rejects_invalid_tensor_ranges(tmp_path, dtype, shape, offsets):
+    import json
+
+    path = tmp_path / "weights"
+    header = json.dumps({"weight": {"dtype": dtype, "shape": shape, "data_offsets": offsets}}).encode()
+    path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(4))
+    with path.open("rb") as file, pytest.raises(ValueError, match="weight"):
+        loading.read_header(file)
+
+
+def test_cpu_reads_in_offset_order_and_retries_short_reads(tmp_path, monkeypatch):
+    import json
+
+    model = torch.nn.Sequential(torch.nn.Linear(2, 1, device="meta"))
+    path = tmp_path / "weights"
+    header = json.dumps(
+        {
+            "__metadata__": {"format": "pt"},
+            "0.bias": {"dtype": "BF16", "shape": [1], "data_offsets": [4, 6]},
+            "0.weight": {"dtype": "F16", "shape": [1, 2], "data_offsets": [0, 4]},
+        }
+    ).encode()
+    path.write_bytes(len(header).to_bytes(8, "little") + header + bytes.fromhex("003c00c04040"))
+    offsets = []
+    preadv = loading.os.preadv
+
+    def read(fd, buffers, offset):
+        offsets.append(offset - 8 - len(header))
+        return preadv(fd, [buffers[0][:2]], offset)
+
+    monkeypatch.setattr(loading.os, "preadv", read)
+    loading.load_weights(model, path, torch.device("cpu"), torch.float32)
+    assert offsets == [0, 2, 4]
+    assert model[0].weight.tolist() == [[1.0, -2.0]]
+    assert model[0].bias.tolist() == [3.0]
+
+
+@requires_mps
+def test_bf16_load_reads_even_matching_dtype_in_workers(tmp_path, monkeypatch):
+    model = torch.nn.Sequential(*(torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16) for _ in range(8)))
+    path = tmp_path / "weights"
+    save_file(model.state_dict(), path)
+    target = torch.nn.Sequential(*(torch.nn.Linear(8, 8, bias=False, device="meta") for _ in range(8)))
+    reads = []
+    preadv = loading.os.preadv
+
+    def read(fd, buffers, offset):
+        reads.append((threading.current_thread(), len(buffers[0])))
+        return preadv(fd, buffers, offset)
+
+    monkeypatch.setattr(loading.os, "preadv", read)
+    loading.load_weights(target, path, torch.device("mps"), torch.bfloat16)
+    assert sum(size for _, size in reads) == 8 * 8 * 8 * 2
+    assert all(not worker.is_alive() for worker, _ in reads)
+    for source, loaded in zip(model.parameters(), target.parameters(), strict=True):
+        assert torch.equal(source, loaded.cpu())
+
+
+def test_model_inspection_is_offline_and_counts_distinct_files(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: pytest.fail("network access"))
+    monkeypatch.setattr(cache.constants, "HF_HUB_CACHE", str(tmp_path / "not/yet/created"))
+    monkeypatch.setattr(cache, "try_to_load_from_cache", lambda *a, **k: None)
+    for folder in ["", "turbo", "depth", "upscaler"]:
+        root = tmp_path / folder
+        root.mkdir(exist_ok=True)
+        (root / "config.yaml").write_text("{}")
+        (root / "model.safetensors").write_bytes(b"1234")
+    (tmp_path / "duplicate").symlink_to(tmp_path / "model.safetensors")
+    (tmp_path / "turbo/distill.yaml").write_text("dmd")
+    (tmp_path / "depth/empty_prompt.safetensors").write_bytes(b"x")
+    report = cache.inspect_models(str(tmp_path), weights=str(tmp_path))
+    assert report["free_bytes"] > 0 and report["cache_dir"] == str((tmp_path / "not/yet/created").resolve())
+    assert not (tmp_path / "not").exists()
+    models = {m["id"]: m for m in report["models"]}
+    assert set(models) == {"qwen3_vl", "turbo", "original", "depth", "upscaler"}
+    assert models["original"]["installed_bytes"] == 6 and not models["original"]["ready"]
+    assert models["turbo"]["state"] == "installed" and not models["turbo"]["ready"]
+    assert models["depth"]["ready"] and models["depth"]["installed_bytes"] == 7
+    assert models["upscaler"]["state"] == "missing" and models["upscaler"]["installed_bytes"] == 0
+    assert models["qwen3_vl"]["state"] == "missing"
+
+
+def test_catalog_distinguishes_standalone_task_and_missing_local_sources(tmp_path):
+    for name in ("model.safetensors", "empty_prompt.safetensors"):
+        (tmp_path / name).write_text("fixture")
+    for task, ready in [("restoration", "upscaler"), ("depth", "depth"), ("other", None)]:
+        (tmp_path / "config.yaml").write_text(f"task: {{name: {task}}}")
+        report = cache.inspect_models(checkpoint=str(tmp_path / "missing"), weights=str(tmp_path))
+        models = {entry["id"]: entry for entry in report["models"]}
+        assert models["original"]["state"] == "missing"
+        for mid in ("depth", "upscaler"):
+            assert models[mid]["ready"] == (mid == ready)
