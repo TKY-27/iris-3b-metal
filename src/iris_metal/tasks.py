@@ -1,6 +1,7 @@
 """GPU fine-tunes using upstream image preprocessing."""
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
@@ -76,17 +77,51 @@ def _read_export(path: Path, task: str) -> tuple[object, dict, dict]:
     return inference_config(raw, []), settings, load_file(path / "empty_prompt.safetensors")
 
 
-class MetalDepth(DepthPredictor):
+# Upstream preprocessing calls model()/restore_tile() without a callback argument.
+# Scope cancellation to this invocation, never to the lifetime of a cached model.
+_cancel: ContextVar[Callable[[], None] | None] = ContextVar("iris_task_cancel", default=None)
+
+
+def _check_cancelled() -> None:
+    check = _cancel.get()
+    if check is not None:
+        check()
+
+
+class _CancellableTask:
+    def __call__(
+        self, image: Image.Image, *args, raise_if_cancelled: Callable[[], None] | None = None, **kwargs
+    ):
+        token = _cancel.set(raise_if_cancelled)
+        try:
+            _check_cancelled()
+            result = super().__call__(image, *args, **kwargs)
+            _check_cancelled()
+            return result
+        finally:
+            _cancel.reset(token)
+
+
+class MetalDepth(_CancellableTask, DepthPredictor):
     """Relative log depth (-1 near, +1 far); see ``DepthPredictor.__call__``."""
 
     to = _same_device
 
-    def __init__(self, export: Path, device: str = "mps", attention_dtype: torch.dtype = torch.float16):
+    def __init__(
+        self,
+        export: Path,
+        device: str = "mps",
+        attention_dtype: torch.dtype = torch.float16,
+        *,
+        raise_if_cancelled: Callable[[], None] | None = None,
+    ):
         cfg, _, prompt = _read_export(export, "depth")
         self.device = torch.device(device)
         with torch.device("meta"):
             model = IrisDepth(cfg.model)
-        load_weights(model, export / "model.safetensors", self.device)
+        load_weights(model, export / "model.safetensors", self.device, raise_if_cancelled=raise_if_cancelled)
+        if raise_if_cancelled is not None:
+            raise_if_cancelled()
         engine = MetalIris(model.pixel, attention_dtype=attention_dtype, release_folded=True)
         text = engine.encode_text(prompt["embeddings"], prompt["mask"])
         time = float(cfg.flow.num_train_timesteps)
@@ -95,7 +130,10 @@ class MetalDepth(DepthPredictor):
         def predict(rgb: torch.Tensor, embeddings: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
             x = torch.cat([rgb, rgb.new_zeros(rgb.shape[0], 1, *rgb.shape[2:])], dim=1)
             t = rgb.new_full((rgb.shape[0],), time)
-            return require_finite(reducer(engine(x, t, text.expand(rgb.shape[0], -1, -1))))
+            _check_cancelled()
+            result = require_finite(reducer(engine(x, t, text.expand(rgb.shape[0], -1, -1))))
+            _check_cancelled()
+            return result
 
         # the upstream __call__ evaluates self.model(rgb, self.embeddings, self.mask)
         self.model = predict
@@ -103,7 +141,7 @@ class MetalDepth(DepthPredictor):
         self.patch = cfg.model.patch_size
 
 
-class MetalRestorer(Restorer):
+class MetalRestorer(_CancellableTask, Restorer):
     """One-step restoration and 4x upscaling; see ``Restorer.__call__``.
 
     ``on_tile``, when set, runs before every tile; the server reports progress
@@ -113,14 +151,23 @@ class MetalRestorer(Restorer):
     on_tile: Callable[[], None] | None = None
     to = _same_device
 
-    def __init__(self, export: Path, device: str = "mps", attention_dtype: torch.dtype = torch.float16):
+    def __init__(
+        self,
+        export: Path,
+        device: str = "mps",
+        attention_dtype: torch.dtype = torch.float16,
+        *,
+        raise_if_cancelled: Callable[[], None] | None = None,
+    ):
         cfg, settings, prompt = _read_export(export, "restoration")
         if cfg.flow.prediction != "v":
             raise ValueError("the restorer expects a v-prediction parent")
         self.device = torch.device(device)
         with torch.device("meta"):
             model = IrisDiT(cfg.model)
-        load_weights(model, export / "model.safetensors", self.device)
+        load_weights(model, export / "model.safetensors", self.device, raise_if_cancelled=raise_if_cancelled)
+        if raise_if_cancelled is not None:
+            raise_if_cancelled()
         self.engine = MetalIris(model, attention_dtype=attention_dtype, release_folded=True)
         self.text = self.engine.encode_text(prompt["embeddings"], prompt["mask"])
         self.patch = cfg.model.patch_size
@@ -143,8 +190,11 @@ class MetalRestorer(Restorer):
 
     @torch.no_grad()
     def restore_tile(self, x: torch.Tensor) -> torch.Tensor:
+        _check_cancelled()
         if self.on_tile is not None:  # the previous tile has synced (require_finite)
             self.on_tile()
         t = torch.full((x.shape[0],), self.time, device=x.device)
         v = self.engine(x, t, self.text.expand(x.shape[0], -1, -1))
-        return require_finite(x.float() - self.sigma * v)
+        result = require_finite(x.float() - self.sigma * v)
+        _check_cancelled()  # including the last tile, before resizing and colour correction
+        return result

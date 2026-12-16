@@ -220,3 +220,46 @@ def test_doctor_reports_runtime_and_readiness_offline(monkeypatch, capsys):
     cli.main(["doctor"])
     text = capsys.readouterr().out
     assert "MPS unavailable" in text and "/offline" in text and "needs qwen3_vl" in text
+
+
+def test_depth_output_pair_is_not_published_on_array_failure(tmp_path, monkeypatch):
+    import numpy as np
+
+    source = tmp_path / "test.png"
+    Image.new("RGB", (4, 4)).save(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    existing = out / "test_depth.npy"
+    existing.write_bytes(b"old")
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(cli, "load_task", lambda *a: lambda image, max_side: np.ones((4, 4)))
+
+    def fail(path, data):
+        Path(path).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(np, "save", fail)
+        with pytest.raises(OSError, match="disk full"):
+            cli.task_main("depth", [str(source), "--out", str(out)])
+    assert list(out.iterdir()) == [existing]
+    cli.task_main("depth", [str(source), "--out", str(out)])
+    assert existing.read_bytes() == b"old"
+    np.testing.assert_array_equal(np.load(out / "test-2_depth.npy"), np.ones((4, 4)))
+    with Image.open(out / "test-2_depth.png") as preview:
+        assert preview.size == (4, 4)
+
+
+def test_serve_lifecycle_options(monkeypatch):
+    from iris_metal import server
+
+    calls = []
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(server, "serve", lambda *args: calls.append(args))
+    monkeypatch.setenv("IRIS_PARENT_PID", "25")
+    cli.serve_main([])
+    cli.serve_main(["--idle-unload", "2.5", "--parent-pid", "50"])
+    assert [args[-2:] for args in calls] == [(0, 25), (2.5, 50)]
+    for args in (["--idle-unload", "-1"], ["--idle-unload", "nan"], ["--parent-pid", "0"]):
+        with pytest.raises(SystemExit):
+            cli.serve_main(args)

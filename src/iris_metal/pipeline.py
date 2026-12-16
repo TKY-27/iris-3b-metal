@@ -54,7 +54,14 @@ class StepReporter:
     GPU busy.
     """
 
-    def __init__(self, total: int, on_step: Callable[[int, int], None] | None, device: torch.device):
+    def __init__(
+        self,
+        total: int,
+        on_step: Callable[[int, int], None] | None,
+        device: torch.device,
+        raise_if_cancelled: Callable[[], None] | None = None,
+    ):
+        self.raise_if_cancelled = raise_if_cancelled
         self.total = total
         self.on_step = on_step
         self.use_events = device.type == "mps" and on_step is not None
@@ -62,6 +69,10 @@ class StepReporter:
         self._events = [torch.mps.Event(), torch.mps.Event()] if self.use_events else []
         self._slot = 0
         self._pending: torch.mps.Event | None = None
+
+    def before_step(self) -> None:
+        if self.raise_if_cancelled is not None:
+            self.raise_if_cancelled()
 
     def queued(self) -> None:
         """Call after queuing a step."""
@@ -126,6 +137,8 @@ class IrisPipeline:
         self._adapted.clear()
         self._conditioning_identity = None
         if self._engine is not None:
+            if isinstance(self._engine, MetalIris):
+                self._engine.clear_caches()
             self._engine = None
             release_memory()
 
@@ -300,9 +313,10 @@ class IrisPipeline:
             self._conditioning([negative_prompt], [encodings[-1]], engine).expand_as(cond) if guided else None
         )
 
-        reporter = StepReporter(steps, on_step, self.device)
+        reporter = StepReporter(steps, on_step, self.device, **cancel)
 
         def velocity(x: torch.Tensor, t: torch.Tensor, text: torch.Tensor) -> torch.Tensor:
+            reporter.before_step()
             out = engine(x, t, text)
             reporter.queued()
             return out
@@ -377,7 +391,7 @@ class IrisPipeline:
         # the release typography gate).
         encodings = self.encode(prompts, **cancel)
         model = self._load(**cancel)
-        reporter = StepReporter(len(self.sigmas), on_step, self.device)
+        reporter = StepReporter(len(self.sigmas), on_step, self.device, **cancel)
         generator = torch.Generator().manual_seed(seed)
         noise = torch.randn(len(prompts), 3, height, width, generator=generator)
 
@@ -389,13 +403,16 @@ class IrisPipeline:
             prediction = self.cfg.flow.prediction
             for i, s in enumerate(sigmas):
                 t = torch.full((x.shape[0],), s * num_train_timesteps, device=x.device, dtype=torch.float32)
+                reporter.before_step()
                 out = model(x, t, cond)
                 reporter.queued()
                 clean = out if prediction == "x" else x - s * out
+                del out
                 if i + 1 < len(sigmas):
                     s_next = sigmas[i + 1]
                     implied_noise = (x - (1.0 - s) * clean) / s
                     x = (1.0 - s_next) * clean + s_next * implied_noise
+                    del clean, implied_noise
             reporter.finish()
             images = to_images(require_finite(clean), clamped=False)
         else:
@@ -412,6 +429,7 @@ class IrisPipeline:
                     return model.parameters()
 
                 def __call__(self, x, t, y, y_mask):
+                    reporter.before_step()
                     out = model(x, t, y, y_mask=y_mask)
                     reporter.queued()
                     return out

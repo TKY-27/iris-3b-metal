@@ -28,6 +28,9 @@ bit-identical to it. The computation is restructured for Apple GPUs:
   block-0 pixel attention).
 """
 
+import inspect
+import threading
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -44,6 +47,7 @@ from iris3b.nn.embeddings import (
 )
 from iris3b.nn.norms import RMSNorm
 from iris3b.nn.rope import rope_1d, rope_2d
+from iris_metal import kernels
 from iris_metal.kernels import (
     HEAD_DIM,
     gated_attn_transpose_,
@@ -65,20 +69,22 @@ def linear(x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
 
 def _linear_into(x: torch.Tensor, layer: nn.Linear, dst: torch.Tensor) -> None:
     """Write ``linear(x, layer)`` into ``dst`` without an intermediate buffer when eligible."""
-    if (
-        layer.bias is None
-        and x.shape[0] == 1
-        and dst.shape[0] == 1
-        and dst.dtype == layer.weight.dtype
-        and dst[0].is_contiguous()
-    ):
-        torch.mm(x[0].to(layer.weight.dtype), layer.weight.t(), out=dst[0])
-        return
-    dst.copy_(linear(x, layer))
+    if dst.dtype == layer.weight.dtype and dst.is_contiguous() and x.is_contiguous():
+        rows = x.flatten(0, -2).to(dst.dtype)
+        out = dst.flatten(0, -2)
+        if layer.bias is None:
+            torch.mm(rows, layer.weight.t(), out=out)
+        else:
+            torch.addmm(layer.bias, rows, layer.weight.t(), out=out)
+    else:
+        dst.copy_(linear(x, layer))
 
 
 def swiglu(x: torch.Tensor, mlp: nn.Module) -> torch.Tensor:
-    return linear(silu_mul_(linear(x, mlp.w1), linear(x, mlp.w3)), mlp.w2)
+    """Consume the modulated input. Both projections finish reading it before w2."""
+    hidden = silu_mul_(linear(x, mlp.w1), linear(x, mlp.w3))
+    _linear_into(hidden, mlp.w2, x)
+    return x
 
 
 def _add_mod_bias(core: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
@@ -193,6 +199,8 @@ class MetalIris:
         self.pixel_dtype = dit.final_layer.linear.weight.dtype
         self.text_dtype = next(m.weight.dtype for m in dit.y_embedder.modules() if isinstance(m, nn.Linear))
         self.attention_dtype = attention_dtype or self.dtype
+        self._forward_lock = threading.Lock()
+        self._tokens: torch.Tensor | None = None
         self._ropes: dict[tuple[int, int], tuple[RopeTable, RopeTable]] = {}
         self._pit_out: list[tuple[torch.Tensor, torch.Tensor | None]] = []
         with torch.no_grad():
@@ -283,10 +291,22 @@ class MetalIris:
             )
         return self._ropes[key]
 
+    def clear_caches(self) -> None:
+        with self._forward_lock:
+            self._tokens = None
+            self._ropes.clear()
+            for name in ("_pos_1d_cache", "_pos_cache"):
+                getattr(self.dit.pixel_embedder, name, {}).clear()
+
     # -- forward -----------------------------------------------------------
     @torch.no_grad()
     def __call__(self, x: torch.Tensor, t: torch.Tensor, text: torch.Tensor) -> torch.Tensor:
         """``x``: ``[B, 3, H, W]``; ``t``: model time ``[B]``; returns FP32 velocity."""
+        # One residual workspace per engine. No returned tensor aliases it.
+        with self._forward_lock:
+            return self._forward(x, t, text)
+
+    def _forward(self, x: torch.Tensor, t: torch.Tensor, text: torch.Tensor) -> torch.Tensor:
         dit, p = self.dit, self.cfg.patch_size
         batch, channels, height, width = x.shape
         if height % p or width % p:
@@ -305,6 +325,7 @@ class MetalIris:
         patches = x_in.reshape(x_batch, channels, grid[0], p, grid[1], p).permute(0, 2, 4, 1, 3, 5)
         image_init = linear(patches.reshape(x_batch, n_img, -1), dit.s_embedder.proj)
 
+        del patches
         t_emb = dit.t_embedder(t[:1] if cfg_shared else t)  # [B or 1, 1, D] in the trunk dtype
         cond = F.silu(t_emb)
         cores = {name: linear(cond, core) for name, core in dit.modulation_cores.items()}
@@ -314,17 +335,18 @@ class MetalIris:
 
         # One pre-allocated FP32 residual buffer for [text | image] eliminates the
         # dual->single torch.cat and keeps caller-owned `text` untouched.
-        tokens = torch.empty(
-            (batch, n_text + n_img, self.cfg.hidden_size), device=self.device, dtype=torch.float32
-        )
+        shape = (batch, n_text + n_img, self.cfg.hidden_size)
+        if self._tokens is None or self._tokens.shape != shape or self._tokens.device != self.device:
+            self._tokens = None
+            # Tasks may run under inference_mode and later reuse the same engine under no_grad.
+            with torch.inference_mode(False):
+                self._tokens = torch.empty(shape, device=self.device, dtype=torch.float32)
+        tokens = self._tokens
         text_stream = tokens[:, :n_text]
         image_stream = tokens[:, n_text:]
         text_stream.copy_(text)
-        if cfg_shared:
-            image_stream[0].copy_(image_init[0])
-            image_stream[1].copy_(image_init[0])
-        else:
-            image_stream.copy_(image_init)
+        image_stream.copy_(image_init)
+        del image_init, cond
 
         blocks = dit.blocks
         b0 = blocks[0]
@@ -379,17 +401,20 @@ class MetalIris:
                         None,
                         shared_image=cfg_shared and i == 0,
                     )
+                    del hx, hy, mods_x, mods_y
+                    projection = torch.empty_like(h_single)
                 continue
             last = i == len(blocks) - 1
             if last:
-                self._single_block(block, tokens, h_single, s_mods, n_text, rope, image_only=True)
+                self._single_block(block, tokens, h_single, projection, s_mods, n_text, rope, image_only=True)
             else:
                 next_block = blocks[i + 1]
                 next_s_mods = _add_mod_bias(cores["adaln_img"], next_block.adaln.bias).chunk(6, dim=-1)
-                h_single = self._single_block(
+                self._single_block(
                     block,
                     tokens,
                     h_single,
+                    projection,
                     s_mods,
                     n_text,
                     rope,
@@ -397,9 +422,26 @@ class MetalIris:
                     next_block=next_block,
                     next_mods=next_s_mods,
                 )
+                h_single, projection = projection, h_single
                 s_mods = next_s_mods
 
-        s_cond = F.silu(t_emb + image_stream).to(self.pixel_dtype).reshape(batch * n_img, -1)
+        del h_single, projection, cores, s_mods
+        s_cond = F.silu(t_emb + image_stream, inplace=True).to(self.pixel_dtype).reshape(batch * n_img, -1)
+        del t_emb
+        return self._pixel_stage(x_in, s_cond, tokens, pixel_rope, grid, cfg_shared)
+
+    def _pixel_stage(
+        self,
+        x_in: torch.Tensor,
+        s_cond: torch.Tensor,
+        tokens: torch.Tensor,
+        pixel_rope: RopeTable,
+        grid: tuple[int, int],
+        cfg_shared: bool,
+    ) -> torch.Tensor:
+        dit, p = self.dit, self.cfg.patch_size
+        batch, n_img = tokens.shape[0], grid[0] * grid[1]
+        height, width = x_in.shape[-2:]
         pixel_blocks = dit.pixel_blocks
         pixels, h = pixel_embed_norm(
             x_in,
@@ -408,48 +450,95 @@ class MetalIris:
             pixel_blocks[0].norm1.eps,
             self.pixel_dtype,
         )
+        # Whole patch rows allow the existing final kernel to unpatchify each strip.
+        # Keep the two CFG rows separate so the shared branch always indexes batch 0.
+        rows = max(1, self.PIXEL_TILE_PATCHES // grid[1])
+        # Reference kernels (including CPU BLAS) can round differently if the
+        # matrix height changes. Preserve their full batch shape.
+        tiled = (
+            self.device.type == "mps"
+            and self.pixel_dtype == torch.bfloat16
+            and batch * n_img > self.PIXEL_TILE_PATCHES
+        )
+        group = n_img if tiled else batch * n_img
+        tile_size = min(rows, grid[0]) * grid[1] if tiled else group
+        # s_cond owns its storage. The residual stream is now dead, so lease its
+        # bytes to adaLN until the next forward overwrites the whole stream.
+        elements = tile_size * pixel_blocks[0].adaln.out_features
+        storage = tokens.view(self.pixel_dtype).flatten()
+        if storage.numel() >= elements:
+            scratch = storage[:elements].view(tile_size, -1)
+        else:
+            scratch = s_cond.new_empty(tile_size, pixel_blocks[0].adaln.out_features)
+        # Newer kernels can scatter a strip directly into the full image.
+        direct = tiled and {"patch_offset", "out"} <= inspect.signature(pixel_mlp_final).parameters.keys()
         for i, block in enumerate(pixel_blocks):
             if block.modulation != "post":
                 raise ValueError("MetalIris supports post-modulated PiT blocks only")
-            last_pix = i == len(pixel_blocks) - 1
-            shared_pix = cfg_shared and i == 0
-            if shared_pix:
-                out1 = self._pixel_attn(i, block, h, 1, grid, pixel_rope)
+            last = i == len(pixel_blocks) - 1
+            shared = cfg_shared and i == 0
+            branch = self._pixel_attn(i, block, h, 1 if shared else batch, grid, pixel_rope)
+            if shared:
                 pixels = pixels.repeat(2, 1, 1)
+            if last:
+                del h
+                if tiled:
+                    image = x_in.new_empty(
+                        batch, dit.final_layer.linear.out_features, height, width, dtype=torch.float32
+                    )
             else:
-                out1 = self._pixel_attn(i, block, h, batch, grid, pixel_rope)
-            mods = linear(s_cond, block.adaln).unflatten(1, (block.pixels_per_patch, -1))
-            mlp = block.mlp
-            if last_pix:
-                return pixel_mlp_final(
-                    pixels,
-                    out1,
-                    mods,
-                    block.norm2.weight,
-                    mlp.fc1,
-                    mlp.fc2,
-                    dit.final_layer.norm.weight,
-                    dit.final_layer.linear,
-                    block.norm2.eps,
-                    dit.final_layer.norm.eps,
-                    batch=batch,
-                    grid=grid,
-                    patch=p,
-                )
-            next_norm = pixel_blocks[i + 1].norm1
-            h = pixel_mlp_(
-                pixels,
-                out1,
-                mods,
-                block.norm2.weight,
-                mlp.fc1,
-                mlp.fc2,
-                next_norm.weight,
-                block.norm2.eps,
-                next_eps=next_norm.eps,
-                out=None if shared_pix else (h if h.shape == pixels.shape else None),
-            )
+                if shared:
+                    h = torch.empty_like(pixels)
+                next_norm = pixel_blocks[i + 1].norm1
+            for start in range(0, batch * n_img, group):
+                for offset in range(0, group, tile_size):
+                    count = min(tile_size, group - offset)
+                    tile = slice(start + offset, start + offset + count)
+                    _linear_into(s_cond[tile], block.adaln, scratch[:count])
+                    mods = scratch[:count].unflatten(1, (block.pixels_per_patch, -1))
+                    args = (
+                        pixels[tile],
+                        branch[offset : offset + count] if shared else branch[tile],
+                        mods,
+                        block.norm2.weight,
+                        block.mlp.fc1,
+                        block.mlp.fc2,
+                    )
+                    if last:
+                        output = {"patch_offset": tile.start, "out": image} if direct else {}
+                        strip = pixel_mlp_final(
+                            *args,
+                            dit.final_layer.norm.weight,
+                            dit.final_layer.linear,
+                            block.norm2.eps,
+                            dit.final_layer.norm.eps,
+                            batch=1 if tiled and not direct else batch,
+                            grid=(count // grid[1], grid[1]) if tiled and not direct else grid,
+                            patch=p,
+                            **output,
+                        )
+                        if not tiled:
+                            return strip
+                        if not direct:
+                            top = offset // grid[1] * p
+                            image[start // n_img, :, top : top + strip.shape[2]].copy_(strip[0])
+                        del strip
+                    else:
+                        pixel_mlp_(
+                            *args,
+                            next_norm.weight,
+                            block.norm2.eps,
+                            next_eps=next_norm.eps,
+                            out=h[tile],
+                        )
+                    del args, mods
+            del branch
+            if last:
+                return image
         raise RuntimeError("pixel_blocks must be non-empty")
+
+    # At the released 16x16 patch size each BF16 adaLN row is 32 KiB.
+    PIXEL_TILE_PATCHES = 256
 
     # -- blocks ------------------------------------------------------------
     def _norm_modulate(
@@ -610,15 +699,30 @@ class MetalIris:
             _linear_into(hx, attn.v_proj_x, v[:, n_text:])
             gate_x_logits = linear(hx, block.attn_gate_x)
 
-        out = self._sdpa(q, k, v)
-        out_x = self._gate_and_merge(out, gate_x_logits, token_offset=n_text)
-        out_y = self._gate_and_merge(out, linear(hy, block.attn_gate_y), token_offset=0)
+        gate_y_logits = linear(hy, block.attn_gate_y)
+        flash = getattr(kernels, "flash_attn_gqa_gated", None)
+        out = flash(q, k, v, torch.cat((gate_y_logits, gate_x_logits), dim=1)) if flash is not None else None
+        if out is None:
+            out = self._sdpa(q, k, v)
+            out_x = self._gate_and_merge(out, gate_x_logits, token_offset=n_text)
+            out_y = self._gate_and_merge(out, gate_y_logits)
+        else:
+            out_y, out_x = out[:, :n_text].contiguous(), out[:, n_text:].contiguous()
+        del out, q, k, v, gate_x_logits, gate_y_logits
         hx2 = self._residual_norm_modulate(
-            x, xg1, linear(out_x, attn.proj_x), block.attn_post_norm_x, block.norm_x2, xs2, xc2
+            x,
+            xg1,
+            linear(out_x, attn.proj_x),
+            block.attn_post_norm_x,
+            block.norm_x2,
+            xs2,
+            xc2,
+            out=None if shared_image else hx,
         )
         hy2 = self._residual_norm_modulate(
-            y, yg1, linear(out_y, attn.proj_y), block.attn_post_norm_y, block.norm_y2, ys2, yc2
+            y, yg1, linear(out_y, attn.proj_y), block.attn_post_norm_y, block.norm_y2, ys2, yc2, out=hy
         )
+        del out_x, out_y
         mlp_x = swiglu(hx2, block.mlp_x)
         mlp_y = swiglu(hy2, block.mlp_y)
         if isinstance(next_block, MMDiTBlock):
@@ -658,6 +762,7 @@ class MetalIris:
         block: SingleStreamBlock,
         tokens: torch.Tensor,
         h: torch.Tensor,
+        projection: torch.Tensor,
         mods: tuple[torch.Tensor, ...],
         n_text: int,
         rope: RopeTable,
@@ -665,44 +770,55 @@ class MetalIris:
         image_only: bool,
         next_block: SingleStreamBlock | None = None,
         next_mods: tuple[torch.Tensor, ...] | None = None,
-    ) -> torch.Tensor | None:
+    ) -> None:
         """``tokens``: FP32 ``[B, T + L, D]``, updated in place. With ``image_only``
         the text rows still feed attention but only the image slice is updated."""
         _, _, g1, s2, c2, g2 = mods
         inplace_qk = self.dtype == self.attention_dtype
+        active_tokens = tokens[:, n_text:] if image_only else tokens
+        active = h[:, n_text:].contiguous() if image_only else h
+        # Q dies after attention. Reuse its storage for the projected branch,
+        # then write the two modulated activations back into the consumed buffers.
         if image_only:
-            h_q = h[:, n_text:].contiguous()
-            q = self._heads_nhd(
-                linear(h_q, block.q_proj),
-                block.q_norm,
-                rope,
-                block.num_heads,
-                cis_offset=n_text,
-                inplace=inplace_qk,
-            )
-        else:
-            q = self._heads_nhd(
-                linear(h, block.q_proj), block.q_norm, rope, block.num_heads, inplace=inplace_qk
-            )
+            projection = projection.flatten()[: active.numel()].view_as(active)
+        _linear_into(active, block.q_proj, projection)
+        q = self._heads_nhd(
+            projection,
+            block.q_norm,
+            rope,
+            block.num_heads,
+            cis_offset=n_text if image_only else 0,
+            inplace=inplace_qk,
+        )
         k = self._heads_nhd(
             linear(h, block.k_proj), block.k_norm, rope, block.num_kv_heads, inplace=inplace_qk
         )
-        out = self._sdpa(q, k, linear(h, block.v_proj))
-        if image_only:
-            h, active_tokens = h_q, tokens[:, n_text:]
-        else:
-            active_tokens = tokens
-        out = self._gate_and_merge(out, linear(h, block.attn_gate), token_offset=0)
+        v = linear(h, block.v_proj)
+        gate = linear(active, block.attn_gate)
+        flash = getattr(kernels, "flash_attn_gqa_gated", None)
+        out = flash(q, k, v, gate) if flash is not None else None
+        if out is None:
+            out = self._gate_and_merge(self._sdpa(q, k, v), gate)
+        del q, k, v, gate
+        _linear_into(out, block.attn_proj, projection)
+        del out
         h2 = self._residual_norm_modulate(
-            active_tokens, g1, linear(out, block.attn_proj), block.attn_post_norm, block.norm2, s2, c2
+            active_tokens, g1, projection, block.attn_post_norm, block.norm2, s2, c2, out=active
         )
         mlp = swiglu(h2, block.mlp)
         if next_block is not None and next_mods is not None:
-            return self._residual_norm_modulate(
-                active_tokens, g2, mlp, block.mlp_post_norm, next_block.norm1, next_mods[0], next_mods[1]
+            self._residual_norm_modulate(
+                active_tokens,
+                g2,
+                mlp,
+                block.mlp_post_norm,
+                next_block.norm1,
+                next_mods[0],
+                next_mods[1],
+                out=projection,
             )
-        self._residual(active_tokens, g2, mlp, block.mlp_post_norm)
-        return None
+        else:
+            self._residual(active_tokens, g2, mlp, block.mlp_post_norm)
 
     def _pixel_attn(
         self,
@@ -721,5 +837,6 @@ class MetalIris:
         q = self._heads_nhd(qkv, attn.q_norm, rope, attn.num_heads)
         k = self._heads_nhd(qkv, attn.k_norm, rope, attn.num_heads, col_offset=width)
         sdpa_out = self._sdpa(q, k, qkv[..., 2 * width :])
+        del qkv, q, k
         w_fused, b_fused = self._pit_out[block_idx]
         return F.linear(self._merge_heads(sdpa_out, self.pixel_dtype), w_fused, b_fused).reshape_as(h)

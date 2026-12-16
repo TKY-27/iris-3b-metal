@@ -66,9 +66,12 @@ def server():
     models = Models(pipe, load_task=lambda task: FakeDepth() if task == "depth" else pipe.restorer)
     pipe.runner = JobRunner(models, max_queued=2)
     httpd = LocalServer(("127.0.0.1", 0), make_handler(pipe.runner))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
     yield pipe, f"http://127.0.0.1:{httpd.server_address[1]}"
     httpd.shutdown()
+    httpd.server_close()
+    pipe.gate.set()
+    pipe.runner.close()
 
 
 def request(url, method="GET", body=None):
@@ -112,6 +115,8 @@ def test_health_reports_engine_and_api_versions(server):
         "queued": 0,
         "engine_version": __version__,
         "api_version": 1,
+        "supports_unload": True,
+        "idle_unload_seconds": 0,
         "supported_models": ["original"],
         "loaded_model": "original",
         "max_job_wait_seconds": 10,
@@ -637,6 +642,7 @@ def test_cancel_during_preparation_stops_before_the_first_step():
         time.sleep(0.01)
     assert job.status == "cancelled" and job.step == 0
     assert time.perf_counter() - cancelled_at < 1
+    runner.close()
     assert pipe.prepared < 500
 
 
@@ -760,3 +766,152 @@ def test_model_download_validates_and_checks_missing_capacity(server, empty_hub,
     )
     assert request(url, "POST", {"models": ["x" * 65536]})[0] == 413
     assert not pipe.runner.jobs
+
+
+def test_unload_is_local_only_and_refuses_busy_or_full_queue(server):
+    pipe, base = server
+    url = base + "/v1/unload"
+    host = base.removeprefix("http://")
+    for headers in ({"Host": "foreign.example"}, {"Host": host, "Origin": "null"}):
+        assert raw(base, "POST", "/v1/unload", headers)[0] == 403
+    assert request(url, "POST", {"model": "turbo"})[0] == 400
+    assert request(url, "POST", [])[0] == 400
+    assert raw(base, "POST", "/v1/unload", {"Host": host, "Content-Length": "65537"})[0] == 413
+    pipe.gate.clear()
+    try:
+        first = pipe.runner.submit("test", {}, lambda job: pipe.gate.wait(3) and b"ok")
+        wait_for(base, first.id, "running")
+        for _ in range(2):
+            code, body = request(url, "POST")
+            assert code == 409 and json.loads(body) == {"error": "engine is busy"}
+            pipe.runner.submit("test", {}, lambda job: b"ok")
+        assert request(url, "POST", {})[0] == 409
+        assert pipe.loaded
+    finally:
+        pipe.gate.set()
+    wait_for(base, "3", "done")
+    for payload in (None, {}):
+        code, body = request(url, "POST", payload)
+        assert code == 200 and json.loads(body) == {"resident": None, "loaded_model": None}
+        assert not pipe.loaded
+    assert request(base + f"/v1/jobs/{first.id}/image")[1] == b"ok"
+    pipe.runner.models.task("depth")
+    assert request(url, "POST")[0] == 200
+    assert pipe.runner.models.resident is None
+
+
+def test_idle_unload_starts_after_last_job_and_releases_task(monkeypatch):
+    import iris_metal.server as api
+
+    released = threading.Event()
+    started = threading.Event()
+    finish = threading.Event()
+    models = Models(None, lambda name: object())
+    models.task("depth")
+    monkeypatch.setattr(api, "release_memory", released.set)
+    runner = JobRunner(models, 2, idle_unload=0.08)
+
+    def work(job):
+        started.set()
+        finish.wait(2)
+        return b"ok"
+
+    try:
+        runner.submit("test", {}, work)
+        assert started.wait(2)
+        assert not released.wait(0.12)
+        finish.set()
+        assert released.wait(2)
+        assert models.resident is None
+    finally:
+        finish.set()
+        runner.close()
+
+
+def test_close_cancels_queue_and_joins_before_returning():
+    import queue
+
+    pipe = FakePipeline()
+    started = threading.Event()
+    runner = JobRunner(Models(pipe, lambda name: None), 2)
+
+    def work(job):
+        started.set()
+        assert job.cancel.wait(2)
+        raise RuntimeError("cancel raced with failure")
+
+    active = runner.submit("test", {}, work)
+    assert started.wait(2)
+    waiting = runner.submit("test", {}, lambda job: b"wrong")
+    runner.close()
+    for job in (active, waiting):
+        assert job.summary()["status"] == "cancelled"
+        assert job.error is None and job.work is None and job.png is None
+    assert not runner.worker.is_alive() and not pipe.loaded
+    with pytest.raises(queue.Full):
+        runner.submit("test", {}, work)
+
+
+def test_finished_jobs_bounded_without_further_submission(server, monkeypatch):
+    import iris_metal.server as api
+
+    pipe, base = server
+    monkeypatch.setattr(api, "KEEP_FINISHED", 1)
+    first = pipe.runner.submit("test", {}, lambda job: b"one")
+    wait_for(base, first.id, "done")
+    second = pipe.runner.submit("test", {}, lambda job: b"two")
+    wait_for(base, second.id, "done")
+    assert request(base + f"/v1/jobs/{first.id}")[0] == 404
+    assert request(base + f"/v1/jobs/{second.id}/image")[1] == b"two"
+
+
+def test_serve_releases_worker_on_bind_failure(server):
+    from iris_metal.server import serve
+
+    _, base = server
+    pipe = FakePipeline()
+    with pytest.raises(OSError):
+        serve(Models(pipe, lambda name: None), port=int(base.rsplit(":", 1)[1]))
+    assert not pipe.loaded
+
+
+def test_parent_exit_shuts_down_server_and_unloads(monkeypatch):
+    import iris_metal.server as api
+
+    pipe = FakePipeline()
+    checked = []
+
+    def gone(pid, signal):
+        checked.append((pid, signal))
+        raise ProcessLookupError
+
+    monkeypatch.setenv("IRIS_PARENT_PID", "7777")
+    monkeypatch.setattr(api.os, "kill", gone)
+    monkeypatch.setattr(api.os, "getppid", lambda: 42)
+    thread = threading.Thread(
+        target=api.serve, args=(Models(pipe, lambda name: None), "127.0.0.1", 0), daemon=True
+    )
+    thread.start()
+    thread.join(4)
+    assert not thread.is_alive() and checked == [(7777, 0)]
+    assert not pipe.loaded
+
+
+def test_model_sizes_include_only_required_files_and_unique_indexed_shards(empty_hub):
+    from iris_metal.cache import QWEN_REPO, QWEN_REVISION, inspect_models
+
+    local = empty_hub / "original"
+    local.mkdir()
+    (local / "config.yaml").write_bytes(b"x")
+    (local / "model.safetensors").write_bytes(b"123")
+    (local / "notes.txt").write_bytes(b"unrelated")
+    qwen = empty_hub / QWEN_REPO / QWEN_REVISION
+    qwen.mkdir(parents=True)
+    for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "shard", "extra.safetensors"):
+        (qwen / name).write_bytes(b"xx")
+    index = json.dumps({"weight_map": {"a": "shard", "b": "shard"}})
+    (qwen / "model.safetensors.index.json").write_text(index)
+    models = inspect_models(checkpoint=str(local))["models"]
+    sizes = {model["id"]: model["installed_bytes"] for model in models}
+    assert sizes["original"] == 4
+    assert sizes["qwen3_vl"] == len(index) + 8

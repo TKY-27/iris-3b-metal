@@ -15,6 +15,7 @@ Endpoints (JSON unless noted):
                                    an upscale at its next tile (depth runs in one pass)
     GET    /v1/models              offline catalog and free disk space
     POST   /v1/models/download     {"models", "include_dependencies"} -> 202 {"id"}
+    POST   /v1/unload              release the resident model when idle (409 while busy)
     GET    /v1/health              the resident model and queue depth
 
 A full queue answers 429; cancelling a queued job frees its place at once.
@@ -29,10 +30,12 @@ address, the server cannot tell its own names apart and skips the host check.
 """
 
 import contextlib
+import inspect
 import io
 import itertools
 import json
 import math
+import os
 import queue
 import re
 import socket
@@ -91,6 +94,7 @@ class Job:
     created: float = field(default_factory=time.time)
     seconds: float | None = None
     metadata: dict | None = None
+    _result_metadata: dict | None = field(default=None, init=False, repr=False)
     cancel: threading.Event = field(default_factory=threading.Event)
     revision: int = 0
     changed: threading.Condition | None = None  # the runner's, to wake status waiters
@@ -118,26 +122,43 @@ class Job:
             raise Cancelled
 
     def summary(self) -> dict:
-        summary = {
-            "id": self.id,
-            "kind": self.kind,
-            "status": self.status,
-            "step": self.step,
-            "steps": self.steps,
-            "seconds": self.seconds,
-            "error": self.error,
-            "params": self.params,
-            "metadata": self.metadata,
-            "revision": self.revision,
-        }
-        if self.kind == "download":
-            summary.update(
-                phase=self.phase,
-                model_id=self.model_id,
-                bytes_done=self.bytes_done,
-                bytes_total=self.bytes_total,
-            )
-        return summary
+        with self.changed or contextlib.nullcontext():
+            summary = {
+                "id": self.id,
+                "kind": self.kind,
+                "status": self.status,
+                "step": self.step,
+                "steps": self.steps,
+                "seconds": self.seconds,
+                "error": self.error,
+                "params": self.params,
+                "metadata": self.metadata,
+                "revision": self.revision,
+            }
+            if self.kind == "download":
+                summary.update(
+                    phase=self.phase,
+                    model_id=self.model_id,
+                    bytes_done=self.bytes_done,
+                    bytes_total=self.bytes_total,
+                )
+            return summary
+
+
+def _cancellable(fn, *args, raise_if_cancelled, **kwargs):
+    """Allow existing embedders and stand-ins with the original callable signatures."""
+    if raise_if_cancelled is not None:
+        raise_if_cancelled()
+        try:
+            inspect.signature(fn).bind(*args, **kwargs, raise_if_cancelled=raise_if_cancelled)
+        except (TypeError, ValueError):
+            pass
+        else:
+            kwargs["raise_if_cancelled"] = raise_if_cancelled
+    result = fn(*args, **kwargs)
+    if raise_if_cancelled is not None:
+        raise_if_cancelled()
+    return result
 
 
 class Models:
@@ -146,7 +167,7 @@ class Models:
     def __init__(
         self,
         pipe: IrisPipeline | None,
-        load_task: Callable[[str], object],
+        load_task: Callable[..., object],
         load_generation=None,
         defaults=None,
         sources: dict | None = None,
@@ -165,9 +186,10 @@ class Models:
 
     @property
     def resident(self) -> str | None:
-        if self._task is not None:
-            return self._task[0]
-        return "text-to-image" if self.pipe is not None and self.pipe.loaded else None
+        task, pipe = self._task, self.pipe
+        if task is not None:
+            return task[0]
+        return "text-to-image" if pipe is not None and pipe.loaded else None
 
     def text_to_image(self, model: str = "original") -> IrisPipeline:
         if self._task is not None:
@@ -199,7 +221,17 @@ class Models:
             else None
         )
 
-    def task(self, name: str):
+    def unload_all(self) -> None:
+        self._task = None
+        released = False
+        for pipe in self._generation.values():
+            if pipe.loaded:
+                pipe.unload()  # also releases the allocator cache
+                released = True
+        if not released:
+            release_memory()
+
+    def task(self, name: str, raise_if_cancelled: Callable[[], None] | None = None):
         if self._task is None or self._task[0] != name:
             self._task = None
             released = self.pipe is not None and self.pipe.loaded  # unload() then releases
@@ -207,7 +239,7 @@ class Models:
                 self.pipe.unload()
             if not released:
                 release_memory()  # e.g. after a different task model
-            self._task = (name, self._load_task(name))
+            self._task = (name, _cancellable(self._load_task, name, raise_if_cancelled=raise_if_cancelled))
         return self._task[1]
 
 
@@ -329,7 +361,10 @@ def png(image: Image.Image) -> bytes:
 
 
 class JobRunner:
-    def __init__(self, models: Models, max_queued: int):
+    def __init__(self, models: Models, max_queued: int, idle_unload: float = 0):
+        if not 0 <= idle_unload <= threading.TIMEOUT_MAX:
+            raise ValueError("invalid idle unload timeout")
+        self.idle_unload = idle_unload
         self.models = models
         self.max_queued = max_queued
         self.jobs: dict[str, Job] = {}
@@ -339,7 +374,8 @@ class JobRunner:
         self._waiters = threading.BoundedSemaphore(MAX_JOB_WAITERS)
         self.closed = False
         self._ids = itertools.count(1)
-        threading.Thread(target=self._work, name="iris-worker", daemon=True).start()
+        self.worker = threading.Thread(target=self._work, name="iris-worker", daemon=True)
+        self.worker.start()
 
     @property
     def queued(self) -> int:
@@ -354,15 +390,24 @@ class JobRunner:
         """Queues a job; raises queue.Full when ``max_queued`` jobs are already waiting."""
         job = Job(id=str(next(self._ids)), kind=kind, params=params, work=work, changed=self.lock)
         with self.lock:
-            if self.queued >= self.max_queued:
+            if self.closed or self.queued >= self.max_queued:
                 raise queue.Full
             self.jobs[job.id] = job
-            finished = [j for j in self.jobs.values() if j.status in FINISHED]
-            for old in sorted(finished, key=lambda j: j.created)[:-KEEP_FINISHED]:
-                del self.jobs[old.id]
             self._pending.append(job)
             self.lock.notify_all()
         return job
+
+    def _evict_finished(self) -> None:
+        finished = [j for j in self.jobs.values() if j.status in FINISHED]
+        for old in finished[: max(0, len(finished) - KEEP_FINISHED)]:
+            del self.jobs[old.id]
+
+    def unload(self) -> bool:
+        with self.lock:
+            if self.closed or any(job.status not in FINISHED for job in self.jobs.values()):
+                return False
+            self.models.unload_all()
+            return True
 
     def cancel(self, job: Job) -> None:
         with self.lock:  # a queued job is cancelled at once, not when the worker reaches it
@@ -371,6 +416,7 @@ class JobRunner:
                 job.work = None
                 self._pending.remove(job)
                 job.update(status="cancelled")
+                self._evict_finished()
 
     def wait(self, job: Job, after: int, seconds: float) -> dict:
         """``job``'s summary once its revision is not ``after``, it has finished
@@ -387,34 +433,57 @@ class JobRunner:
             self._waiters.release()
 
     def close(self) -> None:
-        """Answer every status waiter now, e.g. at shutdown."""
+        """Stop intake and let the worker release its models after the last GPU call."""
         with self.lock:
             self.closed = True
+            for job in list(self.jobs.values()):
+                if job.status not in FINISHED:
+                    self.cancel(job)
             self.lock.notify_all()
+        if threading.current_thread() is not self.worker:
+            self.worker.join(timeout=5)
 
     def _work(self) -> None:
-        while True:
-            with self.lock:
-                self.lock.wait_for(lambda: self._pending)
-                job = self._pending.popleft()
-                job.update(status="running")
-            start = time.perf_counter()
-            result = None
-            try:
-                job.raise_if_cancelled()
-                result, status = job.work(job), "done"
-            except Cancelled:
+        try:
+            while True:
+                with self.lock:
+                    timeout = self.idle_unload if self.idle_unload and self.models.resident else None
+                    if not self.lock.wait_for(lambda: self._pending or self.closed, timeout):
+                        if self.models.resident:
+                            self.models.unload_all()
+                        continue
+                    if self.closed:
+                        return
+                    job = self._pending.popleft()
+                    job.update(status="running")
+                self._run(job)
+                del job
+        finally:
+            self.models.unload_all()
+
+    def _run(self, job: Job) -> None:
+        start = time.perf_counter()
+        result = error = None
+        try:
+            job.raise_if_cancelled()
+            result, status = job.work(job), "done"
+        except Cancelled:
+            status = "cancelled"
+        except Exception as exc:  # reported to the client; the worker keeps serving
+            status, error = "failed", f"{type(exc).__name__}: {exc}"
+        with self.lock:
+            if job.cancel.is_set():
                 status = "cancelled"
-            except Exception as exc:  # reported to the client; the worker keeps serving
-                status, job.error = "failed", f"{type(exc).__name__}: {exc}"
-            finally:
-                job.work = None
-            with self.lock:
-                job.png = None if job.cancel.is_set() else result
-                job.update(
-                    seconds=time.perf_counter() - start,
-                    status="cancelled" if job.cancel.is_set() else status,
-                )
+            job.update(
+                work=None,
+                png=result if status == "done" else None,
+                metadata=job._result_metadata if status == "done" else None,
+                _result_metadata=None,
+                error=error if status == "failed" else None,
+                seconds=time.perf_counter() - start,
+                status=status,
+            )
+            self._evict_finished()
 
 
 def download_params(body, catalog: dict) -> dict:
@@ -538,8 +607,13 @@ def text_to_image_job(
         job.raise_if_cancelled()
         image = pipe([prompt], on_step=job.on_step, raise_if_cancelled=job.raise_if_cancelled, **options)[0]
         job.raise_if_cancelled()
-        job.metadata = getattr(pipe, "last_metadata", None)
-        return png(image)
+        result = png(image)
+        metadata = getattr(pipe, "last_metadata", None)
+        if job.changed is None:  # standalone synchronous operation
+            job.update(metadata=metadata)
+        else:
+            job._result_metadata = metadata
+        return result
 
     return work
 
@@ -548,7 +622,11 @@ def depth_job(models: Models, image: Image.Image, max_side: int) -> Callable[[Jo
     def work(job: Job) -> bytes:
         from iris_metal.tasks import depth_image
 
-        return png(depth_image(models.task("depth")(image, max_side=max_side)))
+        predictor = models.task("depth", job.raise_if_cancelled)
+        depth = _cancellable(predictor, image, max_side=max_side, raise_if_cancelled=job.raise_if_cancelled)
+        result = depth_image(depth)
+        job.raise_if_cancelled()
+        return png(result)
 
     return work
 
@@ -557,13 +635,15 @@ def upscale_job(models: Models, image: Image.Image, budget: bool, color_fix: boo
     def work(job: Job) -> bytes:
         from iris3b.downstream.restoration import fit_budget
 
-        restorer = models.task("restoration")
+        restorer = models.task("restoration", job.raise_if_cancelled)
         source = fit_budget(image) if budget else image
         tiles, total = itertools.count(), restorer.tile_count(source.size)
         # progress in finished tiles, reported before each; a cancelled upscale stops there
         restorer.on_tile = lambda: job.on_step(next(tiles), total)
         try:
-            result = restorer(source, color_fix=color_fix)
+            result = _cancellable(
+                restorer, source, color_fix=color_fix, raise_if_cancelled=job.raise_if_cancelled
+            )
         finally:
             restorer.on_tile = None
         job.update(step=total)
@@ -574,6 +654,7 @@ def upscale_job(models: Models, image: Image.Image, budget: bool, color_fix: boo
 
 JOB_PATH = re.compile(r"/v1/jobs/([0-9]+)(/image)?")
 POST_LIMITS = {
+    "/v1/unload": MAX_JSON_BYTES,
     "/v1/models/download": MAX_JSON_BYTES,
     "/v1/images": MAX_JSON_BYTES,
     "/v1/depth": MAX_UPLOAD_BYTES,
@@ -619,7 +700,8 @@ def make_handler(runner: JobRunner):
 
         def _job(self, path: str, image: bool) -> Job | None:
             match = JOB_PATH.fullmatch(path)
-            job = runner.jobs.get(match[1]) if match and bool(match[2]) == image else None
+            with runner.lock:
+                job = runner.jobs.get(match[1]) if match and bool(match[2]) == image else None
             if job is None:
                 self._send(404, {"error": "no such job" if match else "unknown endpoint"})
             return job
@@ -638,15 +720,19 @@ def make_handler(runner: JobRunner):
                 self._send(200, models.catalog())
                 return
             if url.path == "/v1/health":
+                with runner.lock:
+                    resident, loaded_model, queued = models.resident, models.loaded_model, runner.queued
                 self._send(
                     200,
                     {
-                        "resident": models.resident,
-                        "queued": runner.queued,
+                        "resident": resident,
+                        "queued": queued,
                         "engine_version": __version__,
                         "api_version": 1,
+                        "supports_unload": True,
+                        "idle_unload_seconds": runner.idle_unload,
                         "supported_models": models.supported_models,
-                        "loaded_model": models.loaded_model,
+                        "loaded_model": loaded_model,
                         "max_job_wait_seconds": MAX_JOB_WAIT_S,
                         "constraints": {
                             "size_multiple": 16,
@@ -669,10 +755,13 @@ def make_handler(runner: JobRunner):
                     self._send(400, {"error": str(exc)})
                     return
                 self._send(200, job.summary() if wait is None else runner.wait(job, *wait))
-            elif job.png is None:
-                self._send(409, {"error": f"job is {job.status}"})
             else:
-                self._send(200, job.png, "image/png")
+                with runner.lock:
+                    result, status = job.png, job.status
+                if result is None:
+                    self._send(409, {"error": f"job is {status}"})
+                else:
+                    self._send(200, result, "image/png")
 
         def _post(self, url) -> None:
             limit = POST_LIMITS.get(url.path)
@@ -687,7 +776,7 @@ def make_handler(runner: JobRunner):
             if length > limit:
                 self._send(413, {"error": "request too large"})
                 return
-            if runner.full:  # before reading and decoding a large upload
+            if url.path != "/v1/unload" and runner.full:  # before reading and decoding a large upload
                 self._send(429, {"error": "queue is full"})
                 return
             if not runner.intake.acquire(blocking=False):
@@ -702,6 +791,14 @@ def make_handler(runner: JobRunner):
             query = {key: values[-1] for key, values in parse_qs(url.query).items()}
             try:
                 body = self.rfile.read(length)
+                if url.path == "/v1/unload":
+                    if len(body) != length or json.loads(body or b"{}") != {}:
+                        raise ValueError("expected an empty body or {}")
+                    if runner.unload():
+                        self._send(200, {"resident": None, "loaded_model": None})
+                    else:
+                        self._send(409, {"error": "engine is busy"})
+                    return
                 if url.path == "/v1/images":
                     request_body = json.loads(body or b"{}")
                     params = validate(request_body, models.defaults)
@@ -754,13 +851,51 @@ class LocalServer6(LocalServer):
     address_family = socket.AF_INET6
 
 
-def serve(models: Models, host: str = "127.0.0.1", port: int = 8765, max_queued: int = 8) -> None:
+def _watch_parent(pid: int, server: LocalServer, stop: threading.Event) -> None:
+    direct = os.getppid() == pid
+    while not stop.wait(1):
+        if direct and os.getppid() != pid:
+            break
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            continue  # the process exists
+    else:
+        return
+    server.shutdown()
+
+
+def serve(
+    models: Models,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    max_queued: int = 8,
+    idle_unload: float = 0,
+    parent_pid: int | None = None,
+) -> None:
+    if parent_pid is None and "IRIS_PARENT_PID" in os.environ:
+        parent_pid = int(os.environ["IRIS_PARENT_PID"])
+    if parent_pid is not None and not 0 < parent_pid < 2**31:
+        raise ValueError("parent PID must be a positive process ID")
     server_type = LocalServer6 if ":" in host else LocalServer
-    runner = JobRunner(models, max_queued)
-    server = server_type((host, port), make_handler(runner))
-    print(f"iris-metal serving on http://{f'[{host}]' if ':' in host else host}:{port}", flush=True)
+    runner = JobRunner(models, max_queued, idle_unload)
+    stop = threading.Event()
     try:
-        server.serve_forever()
+        with server_type((host, port), make_handler(runner)) as server:
+            print(
+                f"iris-metal serving on http://{f'[{host}]' if ':' in host else host}:{server.server_port}",
+                flush=True,
+            )
+            if parent_pid is not None:
+                threading.Thread(
+                    target=_watch_parent,
+                    args=(parent_pid, server, stop),
+                    name="iris-parent",
+                    daemon=True,
+                ).start()
+            server.serve_forever()
     finally:
+        stop.set()
         runner.close()
-        server.server_close()

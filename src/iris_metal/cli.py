@@ -8,6 +8,8 @@ import os
 import platform
 import re
 import sys
+import tempfile
+import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -203,16 +205,38 @@ def check_output(parser: argparse.ArgumentParser, path: Path) -> None:
         parser.error(f"{path}: give the file a .png, .jpg, .webp, .tif or .bmp extension")
 
 
-def load_task(task: str, source: str = REPO_ID, revision: str | None = None):
+def load_task(
+    task: str,
+    source: str = REPO_ID,
+    revision: str | None = None,
+    *,
+    raise_if_cancelled: Callable[[], None] | None = None,
+):
     from iris_metal.tasks import MetalDepth, MetalRestorer, resolve_task
 
     revision = revision or (REVISION if source == REPO_ID else None)
     export = resolve_task(source, task, revision)
-    return MetalRestorer(export) if task == "restoration" else MetalDepth(export)
+    if raise_if_cancelled is not None:
+        raise_if_cancelled()
+    predictor = MetalRestorer if task == "restoration" else MetalDepth
+    return predictor(export, raise_if_cancelled=raise_if_cancelled)
 
 
 def serve_main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="iris-metal serve", description="Run the local HTTP API.")
+    parser.add_argument(
+        "--idle-unload",
+        type=finite_float,
+        default=0,
+        metavar="SECONDS",
+        help="unload a resident model after this many idle seconds (default: disabled)",
+    )
+    parser.add_argument(
+        "--parent-pid",
+        type=int_range(1, 2**31),
+        default=os.getenv("IRIS_PARENT_PID"),
+        help="shut down when this process exits (default: IRIS_PARENT_PID)",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="default: localhost only")
     parser.add_argument("--port", type=int_range(1, 65536), default=8765)
     parser.add_argument("--queue", type=int_range(1), default=8, help="maximum queued requests")
@@ -225,6 +249,8 @@ def serve_main(argv: list[str]) -> None:
     parser.add_argument("--weights", default=REPO_ID, help="depth and upscaling: local export or repo")
     parser.add_argument("--weights-revision", help="Hugging Face revision of --weights (default: validated)")
     args = parser.parse_args(argv)
+    if not 0 <= args.idle_unload <= threading.TIMEOUT_MAX:
+        parser.error("--idle-unload is outside the supported timeout range")
     import torch
 
     from iris_metal.pipeline import IrisPipeline
@@ -273,6 +299,8 @@ def serve_main(argv: list[str]) -> None:
         args.host,
         args.port,
         args.queue,
+        args.idle_unload,
+        args.parent_pid,
     )
 
 
@@ -333,11 +361,27 @@ def task_main(task: str, argv: list[str]) -> None:
             else:
                 depth = model(image, max_side=args.max_side)
                 name = task_name(args.out, path.stem, "_depth")
-                target = save_new(
-                    target, functools.partial(depth_image(depth).save, format="PNG"), name, (".npy",)
-                )
-                with open(target.with_suffix(".npy"), "xb") as file:  # never replaces either
-                    np.save(file, depth)
+                # Stage both files on the destination filesystem. Hard links publish
+                # complete files exclusively, even if another run raced our plan.
+                with tempfile.TemporaryDirectory(dir=args.out) as staging:
+                    preview = Path(staging) / "depth.png"
+                    array = Path(staging) / "depth.npy"
+                    depth_image(depth).save(preview)
+                    np.save(array, depth)
+                    names = _OutputNames(args.out)
+                    if not names.reserve(target, (".npy",)):
+                        target = names.first_free(name, (".npy",))
+                    while True:
+                        try:
+                            os.link(array, target.with_suffix(".npy"))
+                            try:
+                                os.link(preview, target)
+                            except BaseException:
+                                target.with_suffix(".npy").unlink()
+                                raise
+                            break
+                        except FileExistsError:
+                            target = names.first_free(name, (".npy",))
         print(f"{path} -> {target} ({time.perf_counter() - start:.1f}s)", file=sys.stderr)
 
 

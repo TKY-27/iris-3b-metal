@@ -56,14 +56,14 @@ def download_patterns(mid: str) -> list[str]:
 def complete_export(root: Path, mid: str) -> bool:
     if not all((root / name).is_file() and (root / name).stat().st_size for name in _REQUIRED[mid]):
         return False
-    return mid != "qwen3_vl" or _has_language_shards(root)
+    return mid != "qwen3_vl" or bool(_language_shards(root))
 
 
-def _has_language_shards(root: Path) -> bool:
+def _language_shards(root: Path) -> set[str]:
     try:
         index = json.loads((root / "model.safetensors.index.json").read_text())
         shards = set(index["weight_map"].values())
-        return bool(shards) and all(
+        if all(
             isinstance(shard, str)
             and shard == Path(shard).name
             and shard not in ("", ".", "..")
@@ -71,9 +71,11 @@ def _has_language_shards(root: Path) -> bool:
             and (root / shard).is_file()
             and (root / shard).stat().st_size
             for shard in shards
-        )
+        ):
+            return shards
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
+        pass
+    return set()
 
 
 def cached_snapshot(
@@ -102,7 +104,7 @@ def cached_snapshot(
             return None
     except OSError:
         return None
-    if language and not _has_language_shards(root):
+    if language and not _language_shards(root):
         return None
     return root
 
@@ -169,7 +171,13 @@ def inspect_models(
         try:
             root = _export(mid, repo, rev)
             if root is not None:
-                files = {path.resolve() for path in root.iterdir() if path.is_file()}
+                names = set(_REQUIRED[mid])
+                if mid == "qwen3_vl":
+                    shards = _language_shards(root)
+                    if not shards:
+                        raise ValueError("missing language shards")
+                    names.update(shards)
+                files = {(root / name).resolve() for name in names}
                 size = sum(path.stat().st_size for path in files)
         except (OSError, ValueError):
             size = 0  # invalid or removed local export

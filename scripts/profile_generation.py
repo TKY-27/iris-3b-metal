@@ -112,6 +112,8 @@ def main():
             ),
         )[0]
         seconds = time.perf_counter() - start
+        if i == 0:
+            first_prompt_image = image
         target = args.out / f"request-{i}.png"
         image.save(target, pnginfo=png_info(image))
         results["requests"].append(
@@ -144,7 +146,7 @@ def main():
             "pipeline_path": str(head_path),
             "pipeline_sha256": head_sha256,
             "seconds": time.perf_counter() - start,
-            "pixels_bitwise_equal": baseline.tobytes() == image.tobytes(),
+            "pixels_bitwise_equal": baseline.tobytes() == first_prompt_image.tobytes(),
             "head_pixel_sha256": hashlib.sha256(baseline.tobytes()).hexdigest(),
         }
         baseline.save(args.out / "head-original.png")
@@ -160,7 +162,7 @@ def main():
         reloaded = pipe([args.prompt], height=height, width=width, steps=args.steps, seed=args.seed)[0]
         results["reload"] = {
             "seconds": time.perf_counter() - start,
-            "pixels_bitwise_equal": reloaded.tobytes() == image.tobytes(),
+            "pixels_bitwise_equal": reloaded.tobytes() == first_prompt_image.tobytes(),
         }
         reloaded.save(args.out / "reloaded.png", pnginfo=png_info(reloaded))
         pipe.unload()
