@@ -1,18 +1,24 @@
 """Fused Metal kernels for the transformer trunk, with PyTorch references.
 
-- ``qk_norm_rope`` / ``qk_norm_rope_cis``: per-head RMSNorm + RoPE + layout
-  (``[B, H, N, D]`` or token-major ``[B, N, H, D]``, in-place when eligible)
-  for one query or key projection.
+- ``qk_norm_rope_nhd``: per-head RMSNorm + RoPE -> token-major ``[B, N, H, D]``
+  (in place when eligible) for one query or key projection.
 - ``rms_norm_modulate``: single-pass register-cached RMSNorm + adaLN modulation
-  + downcast, the input of every attention and MLP branch.
+  + downcast, supporting strided batch slices.
 - ``gated_residual_rms_norm_``: single-pass register-cached sandwich post-norm +
-  adaLN gate + residual add, in place on the FP32 residual stream.
+  adaLN gate + residual add, in place on the FP32 residual stream (including
+  strided batch slices).
+- ``gated_residual_norm_modulate_``: bitwise-exact fusion of
+  ``gated_residual_rms_norm_`` and the next branch's ``rms_norm_modulate``,
+  reusing the updated FP32 residual in registers without a DRAM round-trip.
 - ``pixel_embed_norm``: fused ``PixelEmbedder`` (projection + separable 1D
   sincos pos + patchify) and first ``pixel_rms_norm`` in one pass.
 - ``pixel_mlp_``: the per-pixel half of a pixel-transformer block (both
   modulated residual adds, RMSNorm and the 16 -> 64 -> 16 GELU MLP with
   threadgroup-cached weights) plus the RMSNorm that feeds the next block, one
   thread per pixel.
+- ``pixel_mlp_final``: final pixel-transformer block fusing ``pixel_mlp_``
+  (skipping the dead ``pixels`` write), ``final_layer.norm``,
+  ``final_layer.linear``, unpatchify and FP32 image scatter-write in one pass.
 - ``silu_mul_``: exact in-place SwiGLU ``a = silu(a) * b`` for BF16/FP16.
 - ``gated_attn_transpose_``: exact in-place ``[B, H, N, D] -> [B, N, H*D]``
   attention output transpose + sigmoid content gate multiply.
@@ -38,57 +44,6 @@ _SOURCE = r"""
 #include <c10/metal/special_math.h>
 #include <metal_stdlib>
 using namespace metal;
-
-// One SIMD group per (batch, head, token) row of 128 values; lane i owns the
-// rotary pairs i and i + 32, i.e. elements [2i, 2i+1] and [64+2i, 64+2i+1].
-// Grid: (32, n_src, batch * heads) so consecutive SIMD groups in a threadgroup
-// process consecutive tokens of the same head for contiguous [B, H, N, 128] stores
-// and zero 64-bit integer divisions.
-template <typename T, typename U>
-kernel void qk_norm_rope(
-    device const T* src [[buffer(0)]],
-    device U* dst [[buffer(1)]],
-    device const float* weight [[buffer(2)]],
-    device const float* cos_table [[buffer(3)]],
-    device const float* sin_table [[buffer(4)]],
-    constant uint& n_src [[buffer(5)]],
-    constant uint& n_dst [[buffer(6)]],
-    constant uint& heads [[buffer(7)]],
-    constant uint& dst_offset [[buffer(8)]],
-    constant uint& row_stride [[buffer(9)]],
-    constant uint& col_offset [[buffer(10)]],
-    constant float& eps [[buffer(11)]],
-    uint3 pos [[thread_position_in_grid]]) {
-  const uint lane = pos.x;
-  const uint token = pos.y;
-  if (token >= n_src) {
-    return;
-  }
-  const uint bh = pos.z;
-  const uint batch = bh / heads;
-  const uint head = bh - batch * heads;
-
-  device const vec<T, 2>* x2 = reinterpret_cast<device const vec<T, 2>*>(
-      src + ((batch * n_src + token) * row_stride + col_offset + head * 128));
-  device const float2* w2 = reinterpret_cast<device const float2*>(weight);
-  const float2 a = float2(x2[lane]);
-  const float2 b = float2(x2[32 + lane]);
-
-  const float ss = simd_sum(dot(a, a) + dot(b, b));
-  const float r = rsqrt(ss * (1.0f / 128.0f) + eps);
-  const float2 na = a * (r * w2[lane]);
-  const float2 nb = b * (r * w2[32 + lane]);
-
-  const uint out_token = dst_offset + token;
-  const uint t = out_token * 64;
-  const float ca = cos_table[t + lane], sa = sin_table[t + lane];
-  const float cb = cos_table[t + 32 + lane], sb = sin_table[t + 32 + lane];
-
-  device vec<U, 2>* y2 = reinterpret_cast<device vec<U, 2>*>(
-      dst + ((bh * n_dst + out_token) * 128));
-  y2[lane] = vec<U, 2>(float2(na.x * ca - na.y * sa, na.x * sa + na.y * ca));
-  y2[32 + lane] = vec<U, 2>(float2(nb.x * cb - nb.y * sb, nb.x * sb + nb.y * cb));
-}
 
 // Interleaved float2 (cos, sin) table, writing token-major [B, N_dst, H, 128]
 // (which can alias src for zero-allocation in-place single-stream Q/K).
@@ -138,14 +93,10 @@ kernel void qk_norm_rope_nhd(
   y2[32 + lane] = vec<U, 2>(float2(nb.x * csb.x - nb.y * csb.y, nb.x * csb.y + nb.y * csb.x));
 }
 
-#define INSTANTIATE_QK(T, U)                                                           \
-  template [[host_name("qk_norm_rope_" #T "_" #U)]] kernel void qk_norm_rope<T, U>(    \
-      device const T*, device U*, device const float*, device const float*,            \
-      device const float*, constant uint&, constant uint&, constant uint&,             \
-      constant uint&, constant uint&, constant uint&, constant float&, uint3);         \
+#define INSTANTIATE_QK(T, U)                                                               \
   template [[host_name("qk_norm_rope_nhd_" #T "_" #U)]] kernel void qk_norm_rope_nhd<T, U>( \
-      device const T*, device U*, device const float2*, device const float2*,          \
-      constant uint&, constant uint&, constant uint&, constant uint&, constant uint&,  \
+      device const T*, device U*, device const float2*, device const float2*,              \
+      constant uint&, constant uint&, constant uint&, constant uint&, constant uint&,      \
       constant uint&, constant uint&, constant float&, uint3);
 
 // every (projection, attention) dtype pair: trunk and pixel stage times --attention
@@ -176,6 +127,7 @@ kernel void rms_norm_modulate(
     constant uint& width [[buffer(6)]],
     constant float& eps [[buffer(7)]],
     constant uint& mod_stride [[buffer(8)]],
+    constant uint& x_batch_stride [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sid [[simdgroup_index_in_threadgroup]],
@@ -184,7 +136,8 @@ kernel void rms_norm_modulate(
   const uint batch = tg_pos.y;
   const uint row = batch * tokens + token;
   const uint width4 = width >> 2;
-  device const vec<T, 4>* x4 = reinterpret_cast<device const vec<T, 4>*>(x + row * width);
+  device const vec<T, 4>* x4 = reinterpret_cast<device const vec<T, 4>*>(
+      x + batch * x_batch_stride + token * width);
   device vec<U, 4>* o4 = reinterpret_cast<device vec<U, 4>*>(out + row * width);
   device const float4* w4 = reinterpret_cast<device const float4*>(weight);
   device const float4* sh4 = reinterpret_cast<device const float4*>(shift + batch * mod_stride);
@@ -238,6 +191,7 @@ kernel void gated_residual_rms_norm(
     constant uint& width [[buffer(5)]],
     constant float& eps [[buffer(6)]],
     constant uint& mod_stride [[buffer(7)]],
+    constant uint& res_batch_stride [[buffer(8)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sid [[simdgroup_index_in_threadgroup]],
@@ -247,7 +201,8 @@ kernel void gated_residual_rms_norm(
   const uint row = batch * tokens + token;
   const uint width4 = width >> 2;
   device const vec<T, 4>* b4 = reinterpret_cast<device const vec<T, 4>*>(branch + row * width);
-  device float4* x4 = reinterpret_cast<device float4*>(residual + row * width);
+  device float4* x4 = reinterpret_cast<device float4*>(
+      residual + batch * res_batch_stride + token * width);
   device const float4* w4 = reinterpret_cast<device const float4*>(weight);
   device const float4* g4 = reinterpret_cast<device const float4*>(gate + batch * mod_stride);
 
@@ -287,11 +242,114 @@ kernel void gated_residual_rms_norm(
   }
 }
 
+template <typename T, typename U>
+kernel void gated_residual_norm_modulate(
+    device float* residual [[buffer(0)]],
+    device const T* branch [[buffer(1)]],
+    device const float* post_weight [[buffer(2)]],
+    device const float* gate [[buffer(3)]],
+    device const float* next_weight [[buffer(4)]],
+    device const float* next_shift [[buffer(5)]],
+    device const float* next_scale [[buffer(6)]],
+    device U* out [[buffer(7)]],
+    constant uint& tokens [[buffer(8)]],
+    constant uint& width [[buffer(9)]],
+    constant uint& res_batch_stride [[buffer(10)]],
+    constant uint& out_batch_stride [[buffer(11)]],
+    constant uint& post_mod_stride [[buffer(12)]],
+    constant uint& next_mod_stride [[buffer(13)]],
+    constant float& post_eps [[buffer(14)]],
+    constant float& next_eps [[buffer(15)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint token = tg_pos.x;
+  const uint batch = tg_pos.y;
+  const uint row = batch * tokens + token;
+  const uint width4 = width >> 2;
+  device float4* x4 = reinterpret_cast<device float4*>(
+      residual + batch * res_batch_stride + token * width);
+  device const vec<T, 4>* b4 = reinterpret_cast<device const vec<T, 4>*>(branch + row * width);
+  device vec<U, 4>* o4 = reinterpret_cast<device vec<U, 4>*>(
+      out + batch * out_batch_stride + token * width);
+  device const float4* pw4 = reinterpret_cast<device const float4*>(post_weight);
+  device const float4* g4 = reinterpret_cast<device const float4*>(gate + batch * post_mod_stride);
+  device const float4* nw4 = reinterpret_cast<device const float4*>(next_weight);
+  device const float4* sh4 = reinterpret_cast<device const float4*>(next_shift + batch * next_mod_stride);
+  device const float4* sc4 = reinterpret_cast<device const float4*>(next_scale + batch * next_mod_stride);
+
+  threadgroup float sh_ss1[4], sh_ss2[4];
+  if (width4 <= ROW_TG * MAX_REG_VECS) {
+    float4 cached[MAX_REG_VECS];
+    float ss1 = 0.0f;
+    uint k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      const float4 v = float4(b4[j]);
+      cached[k] = v;
+      ss1 += dot(v, v);
+    }
+    ss1 = simd_sum(ss1);
+    if (lane == 0) sh_ss1[sid] = ss1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot1 = (sh_ss1[0] + sh_ss1[1]) + (sh_ss1[2] + sh_ss1[3]);
+    const float r1 = rsqrt(tot1 / float(width) + post_eps);
+
+    float ss2 = 0.0f;
+    k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      const float4 nx = x4[j] + g4[j] * (cached[k] * r1 * pw4[j]);
+      x4[j] = nx;
+      cached[k] = nx;
+      ss2 += dot(nx, nx);
+    }
+    ss2 = simd_sum(ss2);
+    if (lane == 0) sh_ss2[sid] = ss2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot2 = (sh_ss2[0] + sh_ss2[1]) + (sh_ss2[2] + sh_ss2[3]);
+    const float r2 = rsqrt(tot2 / float(width) + next_eps);
+
+    k = 0;
+    for (uint j = tid; j < width4; j += ROW_TG, ++k) {
+      const float4 h = cached[k] * r2 * nw4[j];
+      o4[j] = vec<U, 4>(h * (1.0f + sc4[j]) + sh4[j]);
+    }
+  } else {
+    float ss1 = 0.0f;
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      const float4 v = float4(b4[j]);
+      ss1 += dot(v, v);
+    }
+    ss1 = simd_sum(ss1);
+    if (lane == 0) sh_ss1[sid] = ss1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot1 = (sh_ss1[0] + sh_ss1[1]) + (sh_ss1[2] + sh_ss1[3]);
+    const float r1 = rsqrt(tot1 / float(width) + post_eps);
+
+    float ss2 = 0.0f;
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      const float4 nx = x4[j] + g4[j] * (float4(b4[j]) * r1 * pw4[j]);
+      x4[j] = nx;
+      ss2 += dot(nx, nx);
+    }
+    ss2 = simd_sum(ss2);
+    if (lane == 0) sh_ss2[sid] = ss2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot2 = (sh_ss2[0] + sh_ss2[1]) + (sh_ss2[2] + sh_ss2[3]);
+    const float r2 = rsqrt(tot2 / float(width) + next_eps);
+
+    for (uint j = tid; j < width4; j += ROW_TG) {
+      const float4 h = x4[j] * r2 * nw4[j];
+      o4[j] = vec<U, 4>(h * (1.0f + sc4[j]) + sh4[j]);
+    }
+  }
+}
+
 #define INSTANTIATE_ROW(T, U)                                                                  \
   template [[host_name("rms_norm_modulate_" #T "_" #U)]] kernel void rms_norm_modulate<T, U>(   \
       device const T*, device U*, device const float*, device const float*,                    \
       device const float*, constant uint&, constant uint&, constant float&, constant uint&,    \
-      uint, uint, uint, uint3);
+      constant uint&, uint, uint, uint, uint3);
 
 INSTANTIATE_ROW(float, bfloat);
 INSTANTIATE_ROW(float, float);
@@ -300,11 +358,30 @@ INSTANTIATE_ROW(float, half);
 #define INSTANTIATE_RESIDUAL(T)                                                                 \
   template [[host_name("gated_residual_rms_norm_" #T)]] kernel void gated_residual_rms_norm<T>( \
       device float*, device const T*, device const float*, device const float*,                 \
-      constant uint&, constant uint&, constant float&, constant uint&, uint, uint, uint, uint3);
+      constant uint&, constant uint&, constant float&, constant uint&, constant uint&,          \
+      uint, uint, uint, uint3);
 
 INSTANTIATE_RESIDUAL(bfloat);
 INSTANTIATE_RESIDUAL(float);
 INSTANTIATE_RESIDUAL(half);
+
+#define INSTANTIATE_RESIDUAL_MOD(T, U)                                                                     \
+  template [[host_name("gated_residual_norm_modulate_" #T "_" #U)]] kernel void                            \
+  gated_residual_norm_modulate<T, U>(                                                                      \
+      device float*, device const T*, device const float*, device const float*, device const float*,       \
+      device const float*, device const float*, device U*, constant uint&, constant uint&, constant uint&, \
+      constant uint&, constant uint&, constant uint&, constant float&, constant float&,                    \
+      uint, uint, uint, uint3);
+
+INSTANTIATE_RESIDUAL_MOD(float, float);
+INSTANTIATE_RESIDUAL_MOD(float, bfloat);
+INSTANTIATE_RESIDUAL_MOD(float, half);
+INSTANTIATE_RESIDUAL_MOD(bfloat, bfloat);
+INSTANTIATE_RESIDUAL_MOD(bfloat, half);
+INSTANTIATE_RESIDUAL_MOD(bfloat, float);
+INSTANTIATE_RESIDUAL_MOD(half, half);
+INSTANTIATE_RESIDUAL_MOD(half, bfloat);
+INSTANTIATE_RESIDUAL_MOD(half, float);
 
 // Pixel stage, one thread per pixel with its 16 channels vectorized as 4 x bfloat4.
 // Weights (4.3 KiB) are loaded once per 256-thread threadgroup into threadgroup memory.
@@ -333,30 +410,6 @@ inline void store_normed4(
   for (int c = 0; c < PIX4; ++c) {
     out4[c] = bfloat4(x4[c] * r * w4[c]);
   }
-}
-
-kernel void pixel_rms_norm(
-    device const bfloat4* pixels [[buffer(0)]],
-    device bfloat4* out [[buffer(1)]],
-    device const float4* weight [[buffer(2)]],
-    constant uint& n_pixels [[buffer(3)]],
-    constant float& eps [[buffer(4)]],
-    uint idx [[thread_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float4 w4[PIX4];
-  if (tid < PIX4) {
-    w4[tid] = weight[tid];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (idx >= n_pixels) {
-    return;
-  }
-  float4 x4[PIX4];
-  device const bfloat4* src = pixels + idx * PIX4;
-  for (int c = 0; c < PIX4; ++c) {
-    x4[c] = float4(src[c]);
-  }
-  store_normed4(out + idx * PIX4, x4, w4, eps);
 }
 
 // Fused PixelEmbedder (proj + optional separable 1D sincos pos + patchify) + block0.norm1.
@@ -456,6 +509,7 @@ kernel void pixel_mlp(
     constant uint& n_pixels [[buffer(10)]],
     constant uint& branch_pixels [[buffer(11)]],
     constant float& eps [[buffer(12)]],
+    constant float& next_eps [[buffer(13)]],
     uint idx [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float4 tg_fc1_w[PIX_HIDDEN * PIX4];  // [64][4] float4
@@ -541,7 +595,164 @@ kernel void pixel_mlp(
     x4[g] = round_bf16_4(x4[g] + modulated);
     pix[g] = bfloat4(x4[g]);
   }
-  store_normed4(next_input + idx * PIX4, x4, tg_next_w, eps);
+  store_normed4(next_input + idx * PIX4, x4, tg_next_w, next_eps);
+}
+
+// Final PiT block: skips dead pixels store, fuses final_layer.norm + final_layer.linear
+// + unpatchify + FP32 output scatter-write directly into [B, out_channels, H, W].
+kernel void pixel_mlp_final(
+    device const bfloat4* pixels [[buffer(0)]],
+    device const bfloat4* branch [[buffer(1)]],
+    device const bfloat4* mods [[buffer(2)]],
+    device const float4* norm_weight [[buffer(3)]],
+    device const bfloat* fc1_weight [[buffer(4)]],
+    device const bfloat* fc1_bias [[buffer(5)]],
+    device const bfloat* fc2_weight [[buffer(6)]],
+    device const bfloat* fc2_bias [[buffer(7)]],
+    device const float4* final_norm_weight [[buffer(8)]],
+    device const bfloat* head_weight [[buffer(9)]],
+    device const bfloat* head_bias [[buffer(10)]],
+    device float* out_image [[buffer(11)]],
+    constant uint& n_pixels [[buffer(12)]],
+    constant uint& branch_pixels [[buffer(13)]],
+    constant uint& height [[buffer(14)]],
+    constant uint& width [[buffer(15)]],
+    constant uint& patch [[buffer(16)]],
+    constant uint& out_channels [[buffer(17)]],
+    constant uint& has_head_bias [[buffer(18)]],
+    constant float& eps [[buffer(19)]],
+    constant float& final_eps [[buffer(20)]],
+    uint idx [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float4 tg_fc1_w[PIX_HIDDEN * PIX4];
+  threadgroup float4 tg_fc2_wT[PIX_HIDDEN * PIX4];
+  threadgroup float tg_fc1_b[PIX_HIDDEN];
+  threadgroup float4 tg_fc2_b[PIX4];
+  threadgroup float4 tg_norm_w[PIX4];
+  threadgroup float4 tg_final_w[PIX4];
+  threadgroup float4 tg_head_w[4 * PIX4];
+  threadgroup float tg_head_b[4];
+
+  if (tid < PIX_HIDDEN * PIX4) {
+    const uint j = tid >> 2;
+    const uint g = tid & 3;
+    const uint base = j * PIX + g * 4;
+    tg_fc1_w[tid] = float4(
+        float(fc1_weight[base]),
+        float(fc1_weight[base + 1]),
+        float(fc1_weight[base + 2]),
+        float(fc1_weight[base + 3]));
+    const uint c0 = g * 4;
+    tg_fc2_wT[tid] = float4(
+        float(fc2_weight[c0 * PIX_HIDDEN + j]),
+        float(fc2_weight[(c0 + 1) * PIX_HIDDEN + j]),
+        float(fc2_weight[(c0 + 2) * PIX_HIDDEN + j]),
+        float(fc2_weight[(c0 + 3) * PIX_HIDDEN + j]));
+  }
+  if (tid < PIX_HIDDEN) {
+    tg_fc1_b[tid] = float(fc1_bias[tid]);
+  }
+  if (tid < PIX4) {
+    const uint c0 = tid * 4;
+    tg_fc2_b[tid] = float4(
+        float(fc2_bias[c0]), float(fc2_bias[c0 + 1]), float(fc2_bias[c0 + 2]), float(fc2_bias[c0 + 3]));
+    tg_norm_w[tid] = norm_weight[tid];
+    tg_final_w[tid] = final_norm_weight[tid];
+  }
+  if (tid < out_channels * PIX4) {
+    const uint oc = tid >> 2;
+    const uint g = tid & 3;
+    const uint base = oc * PIX + g * 4;
+    tg_head_w[tid] = float4(
+        float(head_weight[base]),
+        float(head_weight[base + 1]),
+        float(head_weight[base + 2]),
+        float(head_weight[base + 3]));
+  }
+  if (tid < out_channels) {
+    tg_head_b[tid] = has_head_bias ? float(head_bias[tid]) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (idx >= n_pixels) {
+    return;
+  }
+  const uint b_idx = idx < branch_pixels ? idx : idx - branch_pixels;
+  device const bfloat4* pix = pixels + idx * PIX4;
+  device const bfloat4* br = branch + b_idx * PIX4;
+  device const bfloat4* mod = mods + idx * (4 * PIX4);
+
+  float4 x4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    const float4 attn = float4(br[g]);
+    const float4 modulated = round_bf16_4(attn * (1.0f + float4(mod[g])) + float4(mod[PIX4 + g]));
+    x4[g] = round_bf16_4(float4(pix[g]) + modulated);
+  }
+
+  const float ss = dot(x4[0], x4[0]) + dot(x4[1], x4[1]) + dot(x4[2], x4[2]) + dot(x4[3], x4[3]);
+  const float r = rsqrt(ss * (1.0f / float(PIX)) + eps);
+  float4 h4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    h4[g] = round_bf16_4(x4[g] * r * tg_norm_w[g]);
+  }
+
+  float4 out4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    out4[g] = tg_fc2_b[g];
+  }
+  for (int j = 0; j < PIX_HIDDEN; ++j) {
+    const int base = j * PIX4;
+    const float a = round_bf16(
+        tg_fc1_b[j]
+        + dot(h4[0], tg_fc1_w[base])
+        + dot(h4[1], tg_fc1_w[base + 1])
+        + dot(h4[2], tg_fc1_w[base + 2])
+        + dot(h4[3], tg_fc1_w[base + 3]));
+    const float g_val = fast_exact_gelu_bf16(a);
+    out4[0] += g_val * tg_fc2_wT[base];
+    out4[1] += g_val * tg_fc2_wT[base + 1];
+    out4[2] += g_val * tg_fc2_wT[base + 2];
+    out4[3] += g_val * tg_fc2_wT[base + 3];
+  }
+
+  for (int g = 0; g < PIX4; ++g) {
+    const float4 mlp = round_bf16_4(out4[g]);
+    const float4 modulated = round_bf16_4(mlp * (1.0f + float4(mod[2 * PIX4 + g])) + float4(mod[3 * PIX4 + g]));
+    x4[g] = round_bf16_4(x4[g] + modulated);
+  }
+
+  const float ss2 = dot(x4[0], x4[0]) + dot(x4[1], x4[1]) + dot(x4[2], x4[2]) + dot(x4[3], x4[3]);
+  const float r2 = rsqrt(ss2 * (1.0f / float(PIX)) + final_eps);
+  float4 f4[PIX4];
+  for (int g = 0; g < PIX4; ++g) {
+    f4[g] = round_bf16_4(x4[g] * r2 * tg_final_w[g]);
+  }
+
+  const uint hw = height * width;
+  const uint b = idx / hw;
+  const uint rem = idx - b * hw;
+  const uint p2 = patch * patch;
+  const uint patch_idx = rem / p2;
+  const uint in_patch = rem - patch_idx * p2;
+  const uint w_patches = width / patch;
+  const uint py = patch_idx / w_patches;
+  const uint px = patch_idx - py * w_patches;
+  const uint ly = in_patch / patch;
+  const uint lx = in_patch - ly * patch;
+  const uint y = py * patch + ly;
+  const uint x_coord = px * patch + lx;
+  const uint spatial = y * width + x_coord;
+
+  device float* dst = out_image + b * out_channels * hw + spatial;
+  for (uint c = 0; c < out_channels; ++c) {
+    const uint wbase = c * PIX4;
+    dst[c * hw] = round_bf16(
+        tg_head_b[c]
+        + dot(f4[0], tg_head_w[wbase])
+        + dot(f4[1], tg_head_w[wbase + 1])
+        + dot(f4[2], tg_head_w[wbase + 2])
+        + dot(f4[3], tg_head_w[wbase + 3]));
+  }
 }
 
 template <typename T, int N>
@@ -635,72 +846,6 @@ def qk_norm_rope_reference(
         (pairs[..., 0] * c - pairs[..., 1] * s, pairs[..., 0] * s + pairs[..., 1] * c), dim=-1
     )
     return rotated.flatten(-2).to(out_dtype or x.dtype).transpose(1, 2).contiguous()
-
-
-def qk_norm_rope(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    eps: float,
-    heads: int,
-    col_offset: int = 0,
-    out: torch.Tensor | None = None,
-    offset: int = 0,
-    out_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    """Fused per-head RMSNorm + RoPE + ``[B, N, H, D] -> [B, H, N, D]`` layout.
-
-    ``x``: contiguous ``[B, N, W]`` projection whose columns
-    ``[col_offset, col_offset + heads*128)`` hold the heads, so a fused QKV
-    output is read in place. ``cos``/``sin``: FP32 ``[N_out, 64]`` tables for
-    the output token positions. When ``out`` (``[B, heads, N_out, 128]``) is
-    given, rows are written from token ``offset`` on, so that text and image
-    projections land in one attention input without a concatenation. The
-    result has ``out_dtype`` (default: the input dtype).
-    """
-    _require(heads > 0 and col_offset >= 0 and offset >= 0, "heads must be positive and offsets nonnegative")
-    batch, tokens, width = x.shape
-    if out is None:
-        out = x.new_empty(batch, heads, tokens, HEAD_DIM, dtype=out_dtype or x.dtype)
-    if x.device.type != "mps":
-        cols = x[..., col_offset : col_offset + heads * HEAD_DIM]
-        rows = slice(offset, offset + tokens)
-        out[:, :, rows] = qk_norm_rope_reference(cols, weight, cos[rows], sin[rows], eps, out.dtype)
-        return out
-    _require(
-        col_offset + heads * HEAD_DIM <= width and x.is_contiguous(),
-        "qk_norm_rope needs a contiguous [B, N, W] input holding the heads",
-    )
-    _require(
-        out.shape[:2] == (batch, heads) and out.shape[3] == HEAD_DIM and out.is_contiguous(),
-        f"qk_norm_rope output must be a contiguous [{batch}, {heads}, N, {HEAD_DIM}] tensor",
-    )
-    _require(
-        cos.shape == sin.shape == (cos.shape[0], HEAD_DIM // 2)
-        and offset + tokens <= min(cos.shape[0], out.shape[2]),
-        "qk_norm_rope rotary tables or output do not cover the written rows",
-    )
-    _require_fp32(weight=weight, cos=cos, sin=sin)
-    _require(weight.numel() == HEAD_DIM, f"qk_norm_rope gain must have {HEAD_DIM} entries")
-    name = f"qk_norm_rope_{_TYPE_NAMES[x.dtype]}_{_TYPE_NAMES[out.dtype]}"
-    getattr(_library(), name)(
-        x,
-        out,
-        weight,
-        cos,
-        sin,
-        tokens,
-        out.shape[2],
-        heads,
-        offset,
-        width,
-        col_offset,
-        float(eps),
-        threads=[32, tokens, batch * heads],
-        group_size=[32, min(8, tokens), 1],
-    )
-    return out
 
 
 def qk_norm_rope_nhd(
@@ -807,6 +952,27 @@ def _per_batch(vector: torch.Tensor, batch: int, width: int) -> tuple[torch.Tens
     return rows, rows.stride(0)
 
 
+def _row_contiguous_3d(tensor: torch.Tensor, name: str) -> int:
+    """Validate a 3D ``[B, N, D]`` tensor with contiguous 4-aligned rows; return
+    its element batch stride (0 when ``B == 1``)."""
+    _require(tensor.dim() == 3, f"{name} must be 3D [B, N, D]")
+    batch, tokens, width = tensor.shape
+    _require(batch > 0 and tokens > 0 and width > 0, f"{name} must be non-empty")
+    _require(
+        tensor.stride(2) == 1
+        and (tokens == 1 or tensor.stride(1) == width)
+        and tensor.storage_offset() % 4 == 0
+        and (batch == 1 or tensor.stride(0) % 4 == 0),
+        f"{name} must have contiguous 4-aligned rows",
+    )
+    batch_stride = 0 if batch == 1 else tensor.stride(0)
+    _require(
+        batch_stride >= 0 and (batch - 1) * batch_stride + tokens * width < 2**31,
+        f"{name} exceeds 32-bit element indexing",
+    )
+    return batch_stride
+
+
 def rms_norm_modulate(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -816,14 +982,13 @@ def rms_norm_modulate(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """``(rms_norm(x) * weight * (1 + scale) + shift).to(out_dtype)`` for ``x``: ``[B, N, D]``
-    and per-sample ``shift``/``scale``: ``[B, 1, D]``."""
+    (including strided batch slices) and per-sample ``shift``/``scale``: ``[B, 1, D]``."""
     batch, tokens, width = x.shape
     if x.device.type != "mps":
         normed = torch.nn.functional.rms_norm(x.float(), (width,), weight, eps)
         return torch.addcmul(shift, normed, 1 + scale).to(out_dtype)
-    _require(
-        width % 128 == 0 and x.is_contiguous(), "rms_norm_modulate needs a contiguous input, width % 128 == 0"
-    )
+    _require(width % 128 == 0, "rms_norm_modulate needs width % 128 == 0")
+    x_batch_stride = _row_contiguous_3d(x, "rms_norm_modulate input")
     _require_fp32(weight=weight)
     _require(weight.numel() == width, "rms_norm_modulate gain width mismatch")
     out = torch.empty(x.shape, device=x.device, dtype=out_dtype)
@@ -843,6 +1008,7 @@ def rms_norm_modulate(
         width,
         float(eps),
         shift_stride,
+        x_batch_stride,
         threads=[128 * tokens, batch, 1],
         group_size=[128, 1, 1],
     )
@@ -852,14 +1018,20 @@ def rms_norm_modulate(
 def gated_residual_rms_norm_(
     residual: torch.Tensor, branch: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, eps: float
 ) -> torch.Tensor:
-    """``residual += gate * rms_norm(branch) * weight`` in place; ``residual``: FP32 ``[B, N, D]``."""
+    """``residual += gate * rms_norm(branch) * weight`` in place; ``residual``: FP32 ``[B, N, D]``
+    (including strided batch slices)."""
     batch, tokens, width = residual.shape
     if residual.device.type != "mps":
         normed = torch.nn.functional.rms_norm(branch.float(), (width,), weight, eps)
         return residual.addcmul_(gate, normed)
     _require(width % 128 == 0 and branch.shape == residual.shape, "gated_residual_rms_norm_ shape mismatch")
-    _require(branch.is_contiguous(), "gated_residual_rms_norm_ needs a contiguous branch")
-    _require_fp32(residual=residual, weight=weight)
+    _require(
+        branch.is_contiguous() and branch.storage_offset() % 4 == 0 and branch.numel() < 2**31,
+        "gated_residual_rms_norm_ needs a contiguous 4-aligned branch",
+    )
+    _require(residual.dtype == torch.float32, "residual must be FP32")
+    res_batch_stride = _row_contiguous_3d(residual, "residual")
+    _require_fp32(weight=weight)
     _require(weight.numel() == width, "gated_residual_rms_norm_ gain width mismatch")
     gate, gate_stride = _per_batch(gate, batch, width)
     getattr(_library(), f"gated_residual_rms_norm_{_TYPE_NAMES[branch.dtype]}")(
@@ -871,10 +1043,100 @@ def gated_residual_rms_norm_(
         width,
         float(eps),
         gate_stride,
+        res_batch_stride,
         threads=[128 * tokens, batch, 1],
         group_size=[128, 1, 1],
     )
     return residual
+
+
+def gated_residual_norm_modulate_(
+    residual: torch.Tensor,
+    branch: torch.Tensor,
+    post_weight: torch.Tensor,
+    gate: torch.Tensor,
+    post_eps: float,
+    next_weight: torch.Tensor,
+    next_shift: torch.Tensor,
+    next_scale: torch.Tensor,
+    next_eps: float,
+    out_dtype: torch.dtype,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bitwise-exact fusion of ``gated_residual_rms_norm_`` + ``rms_norm_modulate``.
+
+    Updates ``residual`` (FP32 ``[B, N, D]``, including strided batch slices) in place
+    and writes the modulated next-branch input to ``out`` (also supporting strided batch
+    slices, allocated if omitted) without re-reading ``residual`` from DRAM.
+    """
+    batch, tokens, width = residual.shape
+    if residual.device.type != "mps":
+        gated_residual_rms_norm_(residual, branch, post_weight, gate, post_eps)
+        res = rms_norm_modulate(residual, next_weight, next_shift, next_scale, next_eps, out_dtype)
+        if out is not None:
+            _require(
+                out.shape == residual.shape and out.dtype == out_dtype,
+                "gated_residual_norm_modulate_ out mismatch",
+            )
+            out.copy_(res)
+            return out
+        return res
+    _require(
+        width % 128 == 0 and branch.shape == residual.shape,
+        "gated_residual_norm_modulate_ shape mismatch",
+    )
+    _require(
+        branch.is_contiguous() and branch.storage_offset() % 4 == 0 and branch.numel() < 2**31,
+        "gated_residual_norm_modulate_ needs a contiguous 4-aligned branch",
+    )
+    _require(residual.dtype == torch.float32, "residual must be FP32")
+    res_batch_stride = _row_contiguous_3d(residual, "residual")
+    _require_fp32(post_weight=post_weight, next_weight=next_weight)
+    _require(
+        post_weight.numel() == width and next_weight.numel() == width,
+        "gated_residual_norm_modulate_ gain width mismatch",
+    )
+    if out is None:
+        out = torch.empty(residual.shape, device=residual.device, dtype=out_dtype)
+        out_batch_stride = 0 if batch == 1 else tokens * width
+    else:
+        _require(
+            out.shape == residual.shape
+            and out.dtype == out_dtype
+            and out.device == residual.device
+            and out.untyped_storage().data_ptr() != residual.untyped_storage().data_ptr(),
+            "gated_residual_norm_modulate_ out must be a distinct buffer matching residual",
+        )
+        out_batch_stride = _row_contiguous_3d(out, "out")
+    gate, post_mod_stride = _per_batch(gate, batch, width)
+    next_shift, next_shift_stride = _per_batch(next_shift, batch, width)
+    next_scale, next_scale_stride = _per_batch(next_scale, batch, width)
+    if next_shift_stride != next_scale_stride:
+        next_shift, next_scale = next_shift.contiguous(), next_scale.contiguous()
+        next_shift_stride = width
+    name = f"gated_residual_norm_modulate_{_TYPE_NAMES[branch.dtype]}_{_TYPE_NAMES[out_dtype]}"
+    getattr(_library(), name)(
+        residual,
+        branch,
+        post_weight,
+        gate,
+        next_weight,
+        next_shift,
+        next_scale,
+        out,
+        tokens,
+        width,
+        res_batch_stride,
+        out_batch_stride,
+        post_mod_stride,
+        next_shift_stride,
+        float(post_eps),
+        float(next_eps),
+        threads=[128 * tokens, batch, 1],
+        group_size=[128, 1, 1],
+    )
+    return out
 
 
 def _aligned(t: torch.Tensor) -> bool:
@@ -994,19 +1256,8 @@ def _pixel_pos_1d(
 
 
 def pixel_rms_norm(pixels: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """``rms_norm(pixels) * weight`` over the 16 channels of each pixel, in the pixel dtype."""
-    if pixels.device.type != "mps" or pixels.dtype != torch.bfloat16:
-        return torch.nn.functional.rms_norm(pixels.float(), pixels.shape[-1:], weight, eps).to(pixels.dtype)
-    _require(
-        pixels.shape[-1] == PIXEL_WIDTH and pixels.is_contiguous(), "pixel_rms_norm needs 16-wide pixels"
-    )
-    _require_fp32(weight=weight)
-    _require(weight.numel() == PIXEL_WIDTH, "pixel_rms_norm gain width mismatch")
-    out = torch.empty_like(pixels)
-    n_pixels = pixels.numel() // PIXEL_WIDTH
-    grid = ((n_pixels + 255) // 256) * 256
-    _library().pixel_rms_norm(pixels, out, weight, n_pixels, float(eps), threads=grid, group_size=256)
-    return out
+    """``rms_norm(pixels) * weight`` over the last dimension, in the pixel dtype."""
+    return torch.nn.functional.rms_norm(pixels.float(), pixels.shape[-1:], weight, eps).to(pixels.dtype)
 
 
 def pixel_embed_norm(
@@ -1079,6 +1330,8 @@ def pixel_mlp_reference(
     fc2: torch.nn.Linear,
     next_norm_weight: torch.Tensor,
     eps: float,
+    *,
+    next_eps: float | None = None,
 ) -> torch.Tensor:
     """The upstream post-modulated PiT update after attention; values the autocast
     path materializes are rounded to the pixel dtype."""
@@ -1093,7 +1346,9 @@ def pixel_mlp_reference(
     mlp = f.linear(g.float(), fc2.weight.float(), fc2.bias.float()).to(dtype)
     modulated = (mlp.float() * (1 + scale2) + shift2).to(dtype)
     pixels.copy_((x.float() + modulated.float()).to(dtype))
-    return f.rms_norm(pixels.float(), pixels.shape[-1:], next_norm_weight, eps).to(dtype)
+    return f.rms_norm(
+        pixels.float(), pixels.shape[-1:], next_norm_weight, eps if next_eps is None else next_eps
+    ).to(dtype)
 
 
 def pixel_mlp_(
@@ -1106,6 +1361,7 @@ def pixel_mlp_(
     next_norm_weight: torch.Tensor,
     eps: float,
     *,
+    next_eps: float | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Finish a post-modulated PiT block in place; return the next block's normed input.
@@ -1117,6 +1373,7 @@ def pixel_mlp_(
     When ``out`` is given, writes the next block's normed input into it to reuse an
     existing buffer instead of allocating a fresh one.
     """
+    eff_next_eps = eps if next_eps is None else next_eps
     shared_branch = (
         branch.shape[1:] == pixels.shape[1:]
         and pixels.shape[0] % 2 == 0
@@ -1124,7 +1381,9 @@ def pixel_mlp_(
     )
     if pixels.device.type != "mps" or pixels.dtype != torch.bfloat16:
         b_full = branch.repeat(2, *([1] * (branch.dim() - 1))) if shared_branch else branch
-        res = pixel_mlp_reference(pixels, b_full, mods, norm_weight, fc1, fc2, next_norm_weight, eps)
+        res = pixel_mlp_reference(
+            pixels, b_full, mods, norm_weight, fc1, fc2, next_norm_weight, eps, next_eps=eff_next_eps
+        )
         if out is not None:
             _require(out.shape == pixels.shape and out.dtype == pixels.dtype, "pixel_mlp_ out mismatch")
             out.copy_(res)
@@ -1182,7 +1441,118 @@ def pixel_mlp_(
         n_pixels,
         branch_pixels,
         float(eps),
+        float(eff_next_eps),
         threads=grid,
         group_size=256,
     )
     return next_input
+
+
+def pixel_mlp_final(
+    pixels: torch.Tensor,
+    branch: torch.Tensor,
+    mods: torch.Tensor,
+    norm_weight: torch.Tensor,
+    fc1: torch.nn.Linear,
+    fc2: torch.nn.Linear,
+    final_norm_weight: torch.Tensor,
+    head_linear: torch.nn.Linear,
+    eps: float,
+    final_eps: float,
+    *,
+    batch: int,
+    grid: tuple[int, int],
+    patch: int,
+) -> torch.Tensor:
+    """Final post-modulated PiT block + ``final_layer.norm`` + ``final_layer.linear``
+    + unpatchify directly into a contiguous FP32 ``[B, out_channels, H, W]`` image.
+
+    Does not write updated ``pixels`` back to DRAM because the pixel stream is dead
+    after the final block.
+    """
+    out_channels = head_linear.out_features
+    height, width = grid[0] * patch, grid[1] * patch
+    shared_branch = (
+        branch.shape[1:] == pixels.shape[1:]
+        and pixels.shape[0] % 2 == 0
+        and branch.shape[0] == pixels.shape[0] // 2
+    )
+    if (
+        pixels.device.type != "mps"
+        or pixels.dtype != torch.bfloat16
+        or out_channels not in (3, 4)
+        or head_linear.weight.dtype != torch.bfloat16
+        or (head_linear.bias is not None and head_linear.bias.dtype != torch.bfloat16)
+    ):
+        b_full = branch.repeat(2, *([1] * (branch.dim() - 1))) if shared_branch else branch
+        h = pixel_mlp_reference(
+            pixels.clone(), b_full, mods, norm_weight, fc1, fc2, final_norm_weight, eps, next_eps=final_eps
+        )
+        out = torch.nn.functional.linear(h.to(head_linear.weight.dtype), head_linear.weight, head_linear.bias)
+        out = out.reshape(batch, grid[0], grid[1], patch, patch, out_channels).permute(0, 5, 1, 3, 2, 4)
+        return out.to(dtype=torch.float32, memory_format=torch.contiguous_format).reshape(
+            batch, out_channels, height, width
+        )
+    _require(
+        pixels.shape[-1] == PIXEL_WIDTH
+        and pixels.numel() == batch * height * width * PIXEL_WIDTH
+        and (branch.shape == pixels.shape or shared_branch)
+        and mods.shape == (*pixels.shape[:-1], 4 * PIXEL_WIDTH)
+        and fc1.weight.shape == (PIXEL_HIDDEN, PIXEL_WIDTH)
+        and fc2.weight.shape == (PIXEL_WIDTH, PIXEL_HIDDEN)
+        and fc1.bias is not None
+        and fc1.bias.shape == (PIXEL_HIDDEN,)
+        and fc2.bias is not None
+        and fc2.bias.shape == (PIXEL_WIDTH,)
+        and head_linear.weight.shape == (out_channels, PIXEL_WIDTH)
+        and (head_linear.bias is None or head_linear.bias.shape == (out_channels,)),
+        "pixel_mlp_final needs the released pixel-stage widths",
+    )
+    tensors = [pixels, branch, mods, fc1.weight, fc1.bias, fc2.weight, fc2.bias, head_linear.weight]
+    if head_linear.bias is not None:
+        tensors.append(head_linear.bias)
+    _require(
+        all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in tensors),
+        "pixel_mlp_final needs contiguous BF16 activations and MLP/head parameters",
+    )
+    _require_fp32(norm_weight=norm_weight, final_norm_weight=final_norm_weight)
+    _require(
+        norm_weight.numel() == final_norm_weight.numel() == PIXEL_WIDTH,
+        "pixel_mlp_final gain width mismatch",
+    )
+    n_pixels = pixels.numel() // PIXEL_WIDTH
+    branch_pixels = branch.numel() // PIXEL_WIDTH
+    _require(
+        n_pixels < 2**31 and batch * out_channels * height * width < 2**31,
+        "pixel_mlp_final exceeds 32-bit element indexing",
+    )
+    out_image = torch.empty((batch, out_channels, height, width), device=pixels.device, dtype=torch.float32)
+    has_head_bias = 1 if head_linear.bias is not None else 0
+    head_bias = head_linear.bias if head_linear.bias is not None else head_linear.weight
+    launch_grid = ((n_pixels + 255) // 256) * 256
+    _library().pixel_mlp_final(
+        pixels,
+        branch,
+        mods,
+        norm_weight,
+        fc1.weight,
+        fc1.bias,
+        fc2.weight,
+        fc2.bias,
+        final_norm_weight,
+        head_linear.weight,
+        head_bias,
+        out_image,
+        n_pixels,
+        branch_pixels,
+        height,
+        width,
+        patch,
+        out_channels,
+        has_head_bias,
+        float(eps),
+        float(final_eps),
+        threads=launch_grid,
+        group_size=256,
+    )
+    return out_image

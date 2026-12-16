@@ -137,10 +137,10 @@ class IrisPipeline:
         if self._engine is None:
             if self.model == "turbo":
                 dit = load_dit(self.checkpoint, self.cfg, self.device, dtype=torch.bfloat16, **cancel)
-                self._engine = MetalIris(dit, attention_dtype=torch.bfloat16)
+                self._engine = MetalIris(dit, attention_dtype=torch.bfloat16, release_folded=True)
             else:
                 dit = load_dit(self.checkpoint, self.cfg, self.device, **cancel)
-                self._engine = MetalIris(dit, attention_dtype=self.attention_dtype)
+                self._engine = MetalIris(dit, attention_dtype=self.attention_dtype, release_folded=True)
         return self._engine
 
     def encode(self, texts: list[str], **cancel) -> list[Encoding]:

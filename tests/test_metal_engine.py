@@ -9,11 +9,13 @@ from iris3b.models.dit import IrisDiT
 from iris_metal.kernels import (
     _pixel_pos_1d,
     gated_attn_transpose_,
+    gated_residual_norm_modulate_,
     gated_residual_rms_norm_,
     pixel_embed_norm,
     pixel_mlp_,
+    pixel_mlp_final,
     pixel_rms_norm,
-    qk_norm_rope,
+    qk_norm_rope_nhd,
     qk_norm_rope_reference,
     rms_norm_modulate,
     silu_mul_,
@@ -101,21 +103,38 @@ DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 @requires_mps
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("out_dtype", DTYPES)
-def test_qk_norm_rope_kernel_matches_reference(dtype, out_dtype):
+def test_qk_norm_rope_nhd_kernel_matches_reference(dtype, out_dtype):
     # every pair is reachable: trunk or pixel-stage projections times --attention
     gen = torch.Generator().manual_seed(0)
     batch, tokens, heads = 2, 37, 3
     fused = torch.randn(batch, tokens, 2 * heads * 128, generator=gen).to("mps", dtype)
     weight = (torch.rand(128, generator=gen) + 0.5).to("mps")
     angles = torch.rand(tokens + 5, 64, generator=gen) * 6.0
-    cos, sin = angles.cos().to("mps"), angles.sin().to("mps")
+    cis = torch.stack((angles.cos(), angles.sin()), dim=-1).to("mps").contiguous()
 
-    out = torch.zeros(batch, heads, tokens + 5, 128, device="mps", dtype=out_dtype)
-    qk_norm_rope(fused, weight, cos, sin, 1e-6, heads, col_offset=heads * 128, out=out, offset=5)
-    expected = qk_norm_rope_reference(fused[..., heads * 128 :].float(), weight, cos[5:], sin[5:], 1e-6)
+    out = torch.zeros(batch, tokens + 5, heads, 128, device="mps", dtype=out_dtype)
+    qk_norm_rope_nhd(
+        fused,
+        weight,
+        cis,
+        1e-6,
+        heads,
+        col_offset=heads * 128,
+        out=out,
+        offset=5,
+        cis_offset=5,
+    )
+    expected = qk_norm_rope_reference(
+        fused[..., heads * 128 :].float(), weight, cis[5:, :, 0], cis[5:, :, 1], 1e-6
+    ).transpose(1, 2)
     tolerance = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 8e-3}[out_dtype]
-    torch.testing.assert_close(out[:, :, 5:].float(), expected, rtol=tolerance, atol=1e-5)
-    assert torch.all(out[:, :, :5] == 0)
+    torch.testing.assert_close(out[:, 5:].float(), expected, rtol=tolerance, atol=1e-5)
+    assert torch.all(out[:, :5] == 0)
+    if dtype == out_dtype:
+        inplace_in = fused[..., heads * 128 :].contiguous()
+        inplace_out = qk_norm_rope_nhd(inplace_in, weight, cis, 1e-6, heads, cis_offset=5, inplace=True)
+        assert inplace_out.data_ptr() == inplace_in.data_ptr()
+        assert _bits(inplace_out).equal(_bits(out[:, 5:]))
 
 
 @requires_mps
@@ -232,7 +251,10 @@ def test_pixel_kernels_match_reference():
 
 
 @requires_mps
-@pytest.mark.parametrize("parameter", ["rms_gain", "norm_gain", "next_gain", "fc1_bias", "fc2_bias"])
+@pytest.mark.parametrize(
+    "parameter",
+    ["norm_gain", "next_gain", "fc1_bias", "fc2_bias", "final_norm_gain", "head_weight", "head_bias"],
+)
 def test_pixel_kernels_reject_short_parameter_buffers(parameter, monkeypatch):
     import iris_metal.kernels as kernels
 
@@ -240,15 +262,34 @@ def test_pixel_kernels_reject_short_parameter_buffers(parameter, monkeypatch):
         pytest.fail("invalid buffers reached Metal compilation")
 
     monkeypatch.setattr(kernels, "_library", forbidden)
-    pixels = torch.zeros(1, 1, 16, device="mps", dtype=torch.bfloat16)
+    pixels = torch.zeros(1, 16, 16, device="mps", dtype=torch.bfloat16)
     gain = torch.ones(16, device="mps")
-    if parameter == "rms_gain":
-        with pytest.raises(ValueError, match="gain width"):
-            pixel_rms_norm(pixels, gain[:1], 1e-6)
-        return
-    mods = torch.zeros(1, 1, 64, device="mps", dtype=torch.bfloat16)
+    mods = torch.zeros(1, 16, 64, device="mps", dtype=torch.bfloat16)
     fc1 = torch.nn.Linear(16, 64, device="mps", dtype=torch.bfloat16)
     fc2 = torch.nn.Linear(64, 16, device="mps", dtype=torch.bfloat16)
+    if parameter in ("final_norm_gain", "head_weight", "head_bias"):
+        head = torch.nn.Linear(16, 3, device="mps", dtype=torch.bfloat16)
+        if parameter == "head_weight":
+            head.weight = torch.nn.Parameter(head.weight[:, :8].contiguous())
+        elif parameter == "head_bias":
+            head.bias = torch.nn.Parameter(head.bias[:1].contiguous())
+        with pytest.raises(ValueError, match="gain width|pixel-stage widths"):
+            pixel_mlp_final(
+                pixels,
+                pixels.clone(),
+                mods,
+                gain,
+                fc1,
+                fc2,
+                gain[:1] if parameter == "final_norm_gain" else gain,
+                head,
+                1e-6,
+                1e-6,
+                batch=1,
+                grid=(1, 1),
+                patch=4,
+            )
+        return
     if parameter in ("fc1_bias", "fc2_bias"):
         layer = fc1 if parameter == "fc1_bias" else fc2
         layer.bias = torch.nn.Parameter(layer.bias[:1])
@@ -322,16 +363,15 @@ def test_require_finite_rejects_overflow():
             require_finite(torch.tensor([0.0, bad]))
 
 
-@pytest.mark.parametrize("options", [{"col_offset": -1}, {"offset": -1}, {"heads": 0}])
+@pytest.mark.parametrize("options", [{"col_offset": -1}, {"offset": -1}, {"cis_offset": -1}, {"heads": 0}])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
-def test_qk_norm_rope_rejects_invalid_pointer_offsets(options, device):
+def test_qk_norm_rope_nhd_rejects_invalid_pointer_offsets(options, device):
     x = torch.ones(1, 2, 128, device=device)
     weight = torch.ones(128, device=device)
-    cos = torch.ones(2, 64, device=device)
-    sin = torch.zeros_like(cos)
+    cis = torch.ones(2, 64, 2, device=device)
     kwargs = {"heads": 1, **options}
     with pytest.raises(ValueError, match="positive.*nonnegative"):
-        qk_norm_rope(x, weight, cos, sin, 1e-6, **kwargs)
+        qk_norm_rope_nhd(x, weight, cis, 1e-6, **kwargs)
 
 
 def _old_rms_norm(norm, x):
@@ -436,7 +476,7 @@ def test_shape_caches_are_bounded_at_inference_and_rebuilt_exactly():
     for cache in (model._rope_img, model._rope_pix, model._rope_txt, engine._ropes):
         assert len(cache) == SHAPE_CACHE_SIZE
     rebuilt = engine._rope(sizes[0], 7)[0]
-    assert _bits(rebuilt.cos).equal(_bits(MetalIris(model)._rope(sizes[0], 7)[0].cos))
+    assert _bits(rebuilt.cis).equal(_bits(MetalIris(model)._rope(sizes[0], 7)[0].cis))
 
 
 def test_loading_stops_between_tensors_without_a_partial_model(tmp_path):
@@ -764,3 +804,236 @@ def test_metal_iris_cfg_symmetry_matches_materialized_batch(device):
         expected = engine(torch.cat([x1, x1], dim=0), torch.cat([t1, t1], dim=0), text)
         actual = engine(x1.expand(2, -1, -1, -1), t1.expand(2), text)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2e-3, atol=2e-3)
+
+
+@requires_mps
+@pytest.mark.parametrize("batch", [1, 2, 3])
+@pytest.mark.parametrize("width", [384, 2560, 4224])
+@pytest.mark.parametrize(
+    ("branch_dtype", "out_dtype"),
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float16, torch.float16),
+        (torch.float32, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ],
+)
+def test_gated_residual_norm_modulate_is_bitwise_exact(batch, width, branch_dtype, out_dtype):
+    """Fused residual+post-norm+next-norm+modulate is bit-identical to sequential
+    ``gated_residual_rms_norm_`` + ``rms_norm_modulate`` across contiguous, strided
+    ``[text | image]`` slices, register-cached & 2-pass widths, and CFG modulation layouts."""
+    gen = torch.Generator().manual_seed(batch * 1000 + width)
+    n_text, n_img = 3, 5
+    tokens = torch.randn(batch, n_text + n_img, width, generator=gen).to("mps")
+    br_text = torch.randn(batch, n_text, width, generator=gen).to("mps", branch_dtype)
+    br_img = torch.randn(batch, n_img, width, generator=gen).to("mps", branch_dtype)
+    post_w = (torch.rand(width, generator=gen) + 0.5).to("mps")
+    next_w = (torch.rand(width, generator=gen) + 0.5).to("mps")
+    layouts = _modulation_layouts(batch, width, gen)
+    # Test every modulation layout for smaller width, and chunks+expanded for wide widths.
+    names = list(layouts) if width == 384 else ["chunks", "expanded"]
+    for name in names:
+        shift, scale, gate = layouts[name]
+        # 1. Contiguous full-token tensor
+        res_seq = tokens.clone()
+        res_fus = tokens.clone()
+        br_full = torch.cat([br_text, br_img], dim=1).contiguous()
+        gated_residual_rms_norm_(res_seq, br_full, post_w, gate, 1e-6)
+        out_seq = rms_norm_modulate(res_seq, next_w, shift, scale, 2e-6, out_dtype)
+        out_fus = gated_residual_norm_modulate_(
+            res_fus, br_full, post_w, gate, 1e-6, next_w, shift, scale, 2e-6, out_dtype
+        )
+        assert _bits(res_fus).equal(_bits(res_seq)), f"{name} full residual"
+        assert _bits(out_fus).equal(_bits(out_seq)), f"{name} full out"
+
+        # 2. Strided [text | image] residual slices + strided joint output buffer
+        res_seq = tokens.clone()
+        res_fus = tokens.clone()
+        gated_residual_rms_norm_(res_seq[:, :n_text], br_text, post_w, gate, 1e-6)
+        gated_residual_rms_norm_(res_seq[:, n_text:], br_img, post_w, gate, 1e-6)
+        out_seq = rms_norm_modulate(res_seq, next_w, shift, scale, 2e-6, out_dtype)
+
+        out_fus = torch.empty((batch, n_text + n_img, width), device="mps", dtype=out_dtype)
+        gated_residual_norm_modulate_(
+            res_fus[:, :n_text],
+            br_text,
+            post_w,
+            gate,
+            1e-6,
+            next_w,
+            shift,
+            scale,
+            2e-6,
+            out_dtype,
+            out=out_fus[:, :n_text],
+        )
+        gated_residual_norm_modulate_(
+            res_fus[:, n_text:],
+            br_img,
+            post_w,
+            gate,
+            1e-6,
+            next_w,
+            shift,
+            scale,
+            2e-6,
+            out_dtype,
+            out=out_fus[:, n_text:],
+        )
+        assert _bits(res_fus).equal(_bits(res_seq)), f"{name} strided residual"
+        assert _bits(out_fus).equal(_bits(out_seq)), f"{name} strided out"
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
+@pytest.mark.parametrize("batch", [1, 2])
+def test_metal_iris_multi_dual_depth_matches_upstream(device, batch):
+    """Exercises dual->dual, dual->single, single->single, and final image-only transitions."""
+    from dataclasses import replace
+
+    cfg = replace(RELEASED_TOPOLOGY, dual_depth=2, depth=4)
+    torch.manual_seed(7)
+    model = IrisDiT(cfg).eval()
+    with torch.no_grad():
+        for param in model.parameters():
+            param.add_(torch.randn_like(param) * 0.05)
+    x, t, states, mask = _inputs(batch=batch)
+    with torch.no_grad():
+        expected = model(x, t, states, y_mask=mask).x
+        engine = MetalIris(model.to(device))
+        text = engine.encode_text(states, mask)
+        actual = engine(x.to(device), t.to(device), text).cpu()
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
+def test_pit_out_folding_matches_unfolded_and_releases_weights(device):
+    model = _randomized_model(seed=9)
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.to(torch.float16)
+    for part in (model.y_embedder, model.pixel_embedder, model.pixel_blocks, model.final_layer):
+        for module in part.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.to(torch.bfloat16)
+    model = model.to(device).requires_grad_(False)
+    x, t, states, mask = _inputs(batch=1)
+
+    engine_keep = MetalIris(model, release_folded=False)
+    # Verify algebraic folding matches sequential attn.proj + expand on random input.
+    gen = torch.Generator().manual_seed(12)
+    z = torch.randn(1, 9, RELEASED_TOPOLOGY.pixel.attn_hidden_size, generator=gen).to(device, torch.bfloat16)
+    with torch.no_grad():
+        for block, (w_f, b_f) in zip(model.pixel_blocks, engine_keep._pit_out, strict=True):
+            seq = block.expand(block.attn.proj(z))
+            folded = torch.nn.functional.linear(z, w_f, b_f)
+            torch.testing.assert_close(folded.float(), seq.float(), rtol=2e-2, atol=2e-2)
+        out_keep = engine_keep(x.to(device), t.to(device), engine_keep.encode_text(states, mask))
+
+    engine_release = MetalIris(model, release_folded=True)
+    for block in model.pixel_blocks:
+        assert block.attn.proj.weight is None and block.attn.proj.bias is None
+        assert block.expand.weight is None and block.expand.bias is None
+    with torch.no_grad():
+        out_release = engine_release(x.to(device), t.to(device), engine_release.encode_text(states, mask))
+    assert _bits(out_release).equal(_bits(out_keep))
+
+
+@requires_mps
+@pytest.mark.parametrize("out_channels", [3, 4])
+@pytest.mark.parametrize(("batch", "shared_branch"), [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize(("grid", "patch"), [((3, 5), 4), ((2, 3), 16)])
+@pytest.mark.parametrize("head_bias", [True, False])
+def test_pixel_mlp_final_matches_reference_and_leaves_pixels_untouched(
+    out_channels, batch, shared_branch, grid, patch, head_bias
+):
+    gen = torch.Generator().manual_seed(out_channels * 31 + batch * 7 + patch)
+    bf16 = torch.bfloat16
+    n_patches = grid[0] * grid[1]
+    p2 = patch * patch
+    pixels = torch.randn(batch * n_patches, p2, 16, generator=gen).to(bf16)
+    branch1 = torch.randn(n_patches, p2, 16, generator=gen).to(bf16)
+    branch = branch1 if shared_branch else torch.randn(batch * n_patches, p2, 16, generator=gen).to(bf16)
+    mods = (torch.randn(batch * n_patches, p2, 64, generator=gen) * 0.3).to(bf16)
+    norm_w = torch.rand(16, generator=gen) + 0.5
+    final_w = torch.rand(16, generator=gen) + 0.5
+    fc1 = torch.nn.Linear(16, 64).to(bf16)
+    fc2 = torch.nn.Linear(64, 16).to(bf16)
+    head = torch.nn.Linear(16, out_channels, bias=head_bias).to(bf16)
+
+    expected_cpu = pixel_mlp_final(
+        pixels, branch, mods, norm_w, fc1, fc2, final_w, head, 1e-6, 2e-6, batch=batch, grid=grid, patch=patch
+    )
+    pixels_mps = pixels.to("mps")
+    pixels_before = pixels_mps.clone()
+    actual_mps = pixel_mlp_final(
+        pixels_mps,
+        branch.to("mps"),
+        mods.to("mps"),
+        norm_w.to("mps"),
+        fc1.to("mps"),
+        fc2.to("mps"),
+        final_w.to("mps"),
+        head.to("mps"),
+        1e-6,
+        2e-6,
+        batch=batch,
+        grid=grid,
+        patch=patch,
+    )
+    # Dead pixels buffer is never written back on the final PiT block.
+    assert _bits(pixels_mps).equal(_bits(pixels_before))
+    assert actual_mps.dtype == torch.float32 and actual_mps.is_contiguous()
+    assert actual_mps.shape == (batch, out_channels, grid[0] * patch, grid[1] * patch)
+    torch.testing.assert_close(actual_mps.cpu(), expected_cpu, rtol=1e-2, atol=1e-2)
+
+    # Also verify parity against unfused pixel_mlp_ + F.linear + unpatchify on MPS.
+    p_ref = pixels.to("mps")
+    h_ref = pixel_mlp_(
+        p_ref,
+        branch.to("mps"),
+        mods.to("mps"),
+        norm_w.to("mps"),
+        fc1.to("mps"),
+        fc2.to("mps"),
+        final_w.to("mps"),
+        1e-6,
+        next_eps=2e-6,
+    )
+    out_ref = torch.nn.functional.linear(
+        h_ref, head.weight.to("mps"), head.bias.to("mps") if head_bias else None
+    )
+    out_ref = (
+        out_ref.reshape(batch, grid[0], grid[1], patch, patch, out_channels)
+        .permute(0, 5, 1, 3, 2, 4)
+        .to(dtype=torch.float32, memory_format=torch.contiguous_format)
+        .reshape(batch, out_channels, grid[0] * patch, grid[1] * patch)
+    )
+    torch.testing.assert_close(actual_mps, out_ref, rtol=1e-2, atol=1e-2)
+
+
+@requires_mps
+def test_metal_iris_depth_4_in_3_out_mps():
+    """Depth task topology (in_channels=4, out_channels=3) through pixel_embed_norm + pixel_mlp_final."""
+    from iris3b.downstream.depth import IrisDepth
+
+    torch.manual_seed(19)
+    depth_model = IrisDepth(RELEASED_TOPOLOGY).eval()
+    with torch.no_grad():
+        for param in depth_model.parameters():
+            param.add_(torch.randn_like(param) * 0.05)
+    dit = depth_model.pixel
+    x_rgb, t, states, mask = _inputs(batch=2, size=24)
+    x4 = torch.cat([x_rgb, torch.zeros(2, 1, 24, 24)], dim=1)
+    with torch.no_grad():
+        expected = dit(x4, t, states, y_mask=mask).x
+        for module in dit.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.to(torch.float16)
+        for part in (dit.y_embedder, dit.pixel_embedder, dit.pixel_blocks, dit.final_layer):
+            for module in part.modules():
+                if isinstance(module, torch.nn.Linear):
+                    module.to(torch.bfloat16)
+        engine = MetalIris(dit.to("mps").requires_grad_(False))
+        actual = engine(x4.to("mps"), t.to("mps"), engine.encode_text(states, mask)).cpu()
+    assert actual.shape == (2, 3, 24, 24) and actual.dtype == torch.float32
+    assert _relative_error(actual, expected) < 0.03

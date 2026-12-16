@@ -348,6 +348,8 @@ def test_turbo_loader_preserves_bf16_linear_storage(tmp_path, monkeypatch):
     assert isinstance(pipe.engine, MetalIris)
     assert pipe.engine.dtype == torch.bfloat16
     assert pipe.engine.attention_dtype == torch.bfloat16
+    assert all(w.dtype == torch.bfloat16 for w, _ in pipe.engine._pit_out)
+    assert all(b.attn.proj.weight is None and b.expand.weight is None for b in pipe.engine.dit.pixel_blocks)
     assert calls == [torch.bfloat16]
 
 
