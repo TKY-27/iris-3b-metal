@@ -10,6 +10,7 @@ from iris3b.nn.embeddings import PixelEmbedder
 from iris_metal.kernels import (
     _largest_divisor_le,
     _library,
+    _verify_simd_width,
     flash_attn_gqa_gated,
     flash_attn_gqa_gated_,
     gated_residual_norm_modulate_,
@@ -238,7 +239,10 @@ def test_pixel_mlp_final_out_and_tiled_patch_offset(device):
         (torch.bfloat16, torch.float16),
     ],
 )
-@pytest.mark.parametrize("batch,n_q,n_kv", [(1, 37, 37), (2, 73, 73), (1, 45, 73)])
+@pytest.mark.parametrize(
+    "batch,n_q,n_kv",
+    [(1, 1, 1), (1, 17, 19), (1, 37, 32), (1, 37, 37), (2, 73, 73), (1, 135, 141), (1, 45, 73)],
+)
 def test_flash_attn_gqa_gated_trunk_single_stream(attn_dtype, out_dtype, batch, n_q, n_kv):
     """NAX GQA-4 single-stream gated attention (including image_only N_q < N_kv) matches FP32 reference."""
     assert flash_attn_gqa_gated_ is flash_attn_gqa_gated
@@ -291,10 +295,11 @@ def test_flash_attn_gqa_gated_dual_stream_split(batch, dtype):
 
 @requires_mps
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_flash_attn_pit_mha_ungated_and_strided_qkv_v(dtype):
+@pytest.mark.parametrize("n", [19, 71, 263])
+def test_flash_attn_pit_mha_ungated_and_strided_qkv_v(dtype, n):
     """PiT MHA (H=10/10, gate=None) writes contiguous [B, N, 1280] directly and accepts strided qkv[..., 2*W:]."""
-    gen = torch.Generator().manual_seed(300)
-    batch, n, heads, d = 2, 71, 10, 128
+    gen = torch.Generator().manual_seed(300 + n)
+    batch, heads, d = 2, 10, 128
     width = heads * d
     q = (torch.randn(batch, n, heads, d, generator=gen) * 0.5).to("mps", dtype)
     k = (torch.randn(batch, n, heads, d, generator=gen) * 0.5).to("mps", dtype)
@@ -586,6 +591,22 @@ def test_swiglu_up_nax_correctness_and_boundaries(dtype, shape):
     assert _bits(got_b).equal(_bits(ref_b))
 
 
+@requires_mps
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("m_rows", [1, 8, 20, 32, 40, 48, 49, 64])
+def test_swiglu_up_nax_small_m_fast_path_bitwise(dtype, m_rows):
+    """Small-M 32x64x32 (M<=48) and crossover 64x64x32 (M>48) NAX SwiGLU match F.linear + silu_mul_ bitwise."""
+    gen = torch.Generator().manual_seed(850 + m_rows)
+    k_in, n_out = 256, 199
+    x = (torch.randn(m_rows, k_in, generator=gen) * 0.3).to("mps", dtype)
+    w1 = (torch.randn(n_out, k_in, generator=gen) * 0.1).to("mps", dtype)
+    w3 = (torch.randn(n_out, k_in, generator=gen) * 0.1).to("mps", dtype)
+
+    ref = silu_mul_(F.linear(x, w1), F.linear(x, w3))
+    got = swiglu_up_nax(x, w1, w3)
+    assert _bits(got).equal(_bits(ref))
+
+
 def test_swiglu_up_nax_cpu_fallback():
     gen = torch.Generator().manual_seed(900)
     x = torch.randn(2, 11, 32, generator=gen)
@@ -601,3 +622,16 @@ def test_has_nax_and_library_loads():
     lib = _library()
     assert lib is not None
     assert isinstance(has_nax(), bool)
+    assert _verify_simd_width(lib) == 32
+
+
+@requires_mps
+@pytest.mark.parametrize("bad_width", [16, 64])
+def test_verify_simd_width_rejects_non_32(bad_width):
+    class _FakeLib:
+        def iris_simd_width(self, buf, *, threads, group_size):
+            assert threads == 1 and group_size == 1
+            buf.fill_(bad_width)
+
+    with pytest.raises(RuntimeError, match="require SIMD width 32"):
+        _verify_simd_width(_FakeLib())

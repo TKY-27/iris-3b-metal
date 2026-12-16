@@ -18,12 +18,15 @@
   workspace slabs).
 - ``flash_attn_gqa_gated`` / ``flash_attn_gqa_gated_``: Metal 4.0 / Apple10 NAX
   ``mpp::tensor_ops::matmul2d`` FlashAttention operating directly on token-major
-  ``[B, N, H, 128]`` tensors with zero transpose copies, double-buffered threadgroup
-  K/V staging, fused in-place single-stream or dual-stream ``sigmoid(gate)`` epilogue,
-  and ungated PiT MHA direct output, with clean fallback on non-NAX Macs / CPU.
+  ``[B, N, H, 128]`` tensors with zero transpose copies, zero-barrier direct-device
+  ``BK=32`` K/V streaming, lazy scaled-max online softmax, fused in-place single-stream
+  or dual-stream ``sigmoid(gate)`` epilogue, and ungated PiT MHA direct output, with
+  clean fallback on non-NAX Macs / CPU.
 - ``swiglu_up_nax``: Metal 4.0 / Apple10 NAX Dual-GEMM fused SwiGLU
-  ``silu(x @ w1^T) * (x @ w3^T)`` eliminating both intermediate up-projection buffers,
-  with clean fallback on non-NAX Macs / CPU.
+  ``silu(x @ w1^T) * (x @ w3^T)`` eliminating both intermediate up-projection buffers
+  (``64x64x32`` 4-SIMD for large batches and ``32x64x32`` 2-SIMD fast path for small
+  ``M <= 48`` such as Qwen3-VL and short text streams), with clean fallback on non-NAX
+  Macs / CPU.
 - ``silu_mul_``: exact ILP=2 in-place SwiGLU ``a = silu(a) * b`` for BF16/FP16.
 - ``gated_attn_transpose_``: exact in-place ``[B, H, N, D] -> [B, N, H*D]``
   attention output transpose + sigmoid content gate multiply.
@@ -70,6 +73,14 @@ _SOURCE = r"""
 #define IRIS_HAS_NAX 0
 #endif
 using namespace metal;
+
+// One-thread hardware invariant probe run once when _library() initializes.
+// All 4-SIMD (128-thread) row kernels index sh_ss[4] assuming SIMD width == 32.
+kernel void iris_simd_width(
+    device uint* out [[buffer(0)]],
+    uint simd_width [[threads_per_simdgroup]]) {
+  out[0] = simd_width;
+}
 
 // Interleaved float2 (cos, sin) table, writing token-major [B, N_dst, H, 128]
 // (which can alias src for zero-allocation in-place single-stream Q/K).
@@ -1433,9 +1444,11 @@ using namespace mpp::tensor_ops;
 // ============================================================================
 // Metal 4.0 / Apple10 NAX FlashAttention (token-major [B, N, H, 128], zero copy)
 // ============================================================================
-// Double-buffered BK=16 K/V staging in 16 KiB threadgroup memory, Q preloaded
-// into register cooperative_tensor, 2-shuffle row reductions (simd_shuffle_xor
-// ^1, ^8), conditional cO rescaling, and vectorized vec<OutT, 4> epilogue.
+// Zero-barrier direct-device BK=32 K/V streaming (0 KiB threadgroup memory for
+// maximum occupancy), Q preloaded into register cooperative_tensor, peeled kv=0
+// interior loop with pointer-incremented K/V tensors, 2-shuffle row reductions
+// (simd_shuffle_xor ^1, ^8), lazy scaled-max exp2 + conditional cO rescaling,
+// and vectorized vec<OutT, 4> epilogue.
 //
 // EPILOGUE_MODE:
 //   0 = ungated direct write into out_a [B, N_q, H_q * 128] (e.g. PiT MHA)
@@ -1443,7 +1456,7 @@ using namespace mpp::tensor_ops;
 //   2 = dual-stream split in-place sigmoid(gate) on out_a [B, n_text, H_q * 128]
 //       and out_b [B, N_q - n_text, H_q * 128] in one pass
 // Compile-time HQ_CONST, HKV_CONST, and V_STRIDE_MULT eliminate runtime stride
-// registers inside the KV loop, keeping occupancy high (~13.2 TF/s on M5).
+// registers inside the KV loop, reaching ~13.7–14.0 TF/s on Apple M5.
 template <
     typename AttnT,
     typename OutT,
@@ -1463,22 +1476,17 @@ kernel void flash_attn_nax(
     constant uint& N_kv [[buffer(6)]],
     constant uint& n_text [[buffer(7)]],
     constant float& scale_log2e [[buffer(8)]],
-    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sid [[simdgroup_index_in_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]) {
   constexpr int BQ = 16;
-  constexpr int BK = 16;
+  constexpr int BK = 32;
   constexpr uint GROUP_RATIO = uint(HQ_CONST / HKV_CONST);
   constexpr uint Q_TILES_TG = uint(NSIMD / Q_HEADS_TG);
   constexpr uint GROUPS_PER_KV = GROUP_RATIO / uint(Q_HEADS_TG);
   constexpr int Q_STRIDE = HQ_CONST * 128;
-  constexpr uint K_STRIDE8 = uint(HKV_CONST) * 16u;
-  constexpr uint V_STRIDE8 = uint(HKV_CONST * V_STRIDE_MULT) * 16u;
-  constexpr uint TOT_TH = uint(NSIMD) * 32u;
-
-  threadgroup AttnT tgK[2][BK * 128];
-  threadgroup AttnT tgV[2][BK * 128];
+  constexpr int K_STRIDE = HKV_CONST * 128;
+  constexpr int V_STRIDE = HKV_CONST * V_STRIDE_MULT * 128;
 
   constexpr auto desc_qk = matmul2d_descriptor(
       BQ, BK, 128, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -1487,20 +1495,25 @@ kernel void flash_attn_nax(
   matmul2d<desc_qk, execution_simdgroup> op_qk;
   matmul2d<desc_pv, execution_simdgroup> op_pv;
 
-  using KVT = tensor<threadgroup AttnT, extents<int32_t, 128, BK>, tensor_inline>;
+  using KVT = tensor<device AttnT, extents<int32_t, 128, BK>, tensor_inline>;
 
-  // Preload Q tile into registers in a scoped block so address temporaries die before the KV loop.
+  // Preload Q tile into registers in a scoped block so address temporaries (including
+  // q_row_start) die before the KV loop, staying below Apple M5's register occupancy cliff.
   auto cQ = op_qk.template get_left_input_cooperative_tensor<AttnT, AttnT, float>();
   {
+    const uint q_row_start = (tgid.x * Q_TILES_TG + (sid / uint(Q_HEADS_TG))) * uint(BQ);
+    // Early exit out-of-bounds SIMD groups (safe: zero threadgroup barriers in kernel).
+    if (q_row_start >= N_q) {
+      return;
+    }
     const uint kv_head_q = tgid.y / GROUPS_PER_KV;
     const uint q_head = kv_head_q * GROUP_RATIO + (tgid.y % GROUPS_PER_KV) * uint(Q_HEADS_TG)
         + (sid % uint(Q_HEADS_TG));
-    const uint q_row_start = (tgid.x * Q_TILES_TG + (sid / uint(Q_HEADS_TG))) * uint(BQ);
-    const uint q_valid = (q_row_start < N_q) ? min(uint(BQ), N_q - q_row_start) : 0u;
+    const uint q_valid = min(uint(BQ), N_q - q_row_start);
     device AttnT* q_ptr = const_cast<device AttnT*>(Q)
-        + (tgid.z * N_q + min(q_row_start, N_q - 1u)) * uint(Q_STRIDE) + q_head * 128u;
+        + (tgid.z * N_q + q_row_start) * uint(Q_STRIDE) + q_head * 128u;
     auto tQ_dev = tensor<device AttnT, dextents<int32_t, 2>, tensor_inline>(
-        q_ptr, dextents<int32_t, 2>(128, int32_t(max(q_valid, 1u))), metal::array<int32_t, 2>{1, Q_STRIDE});
+        q_ptr, dextents<int32_t, 2>(128, int32_t(q_valid)), metal::array<int32_t, 2>{1, Q_STRIDE});
     cQ.load(tQ_dev);
   }
 
@@ -1512,77 +1525,50 @@ kernel void flash_attn_nax(
   for (int16_t i = 0; i < 64; ++i) {
     cO[i] = 0.0f;
   }
-  float m0 = -INFINITY, m1 = -INFINITY;
+  float sm0 = -INFINITY, sm1 = -INFINITY;
   float l0 = 0.0f, l1 = 0.0f;
 
-  const uint kv_head = tgid.y / GROUPS_PER_KV;
-  device const uint4* K8 = reinterpret_cast<device const uint4*>(
-      K + (tgid.z * N_kv * uint(HKV_CONST) + kv_head) * 128u);
-  device const uint4* V8 = reinterpret_cast<device const uint4*>(
-      V + (tgid.z * N_kv * uint(HKV_CONST * V_STRIDE_MULT) + kv_head) * 128u);
-  const uint last_kv = N_kv - 1u;
-
-  auto load_kv = [&](uint buf, uint kv) {
-    threadgroup uint4* dstK = reinterpret_cast<threadgroup uint4*>(tgK[buf]);
-    threadgroup uint4* dstV = reinterpret_cast<threadgroup uint4*>(tgV[buf]);
-    #pragma clang loop unroll(full)
-    for (uint idx = tid; idx < 256u; idx += TOT_TH) {
-      const uint r = min(kv + (idx >> 4), last_kv);
-      const uint c = idx & 15u;
-      if constexpr (V_STRIDE_MULT == 1) {
-        const uint off = r * K_STRIDE8 + c;
-        dstK[idx] = K8[off];
-        dstV[idx] = V8[off];
-      } else {
-        dstK[idx] = K8[r * K_STRIDE8 + c];
-        dstV[idx] = V8[r * V_STRIDE8 + c];
-      }
-    }
-  };
-
-  load_kv(0u, 0u);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint cur = 0u;
-  for (uint kv = 0u; kv < N_kv; kv += uint(BK)) {
-    if (kv + uint(BK) < N_kv) {
-      load_kv(cur ^ 1u, kv + uint(BK));
-    }
-
-    auto tK = KVT(tgK[cur], extents<int32_t, 128, BK>());
-    auto tV = KVT(tgV[cur], extents<int32_t, 128, BK>());
-    op_qk.run(cQ, tK, cS);
-
-    const uint kv_rem = N_kv - kv;
-    if (kv_rem < uint(BK)) {
+  auto do_softmax = [&](uint kv_rem, bool check_tail, bool is_first) {
+    if (check_tail && kv_rem < uint(BK)) {
       const uint c_base = ((lane & 1u) << 2) | (lane & 8u);
       #pragma clang loop unroll(full)
-      for (int k = 0; k < 4; ++k) {
-        if (c_base + uint(k) >= kv_rem) {
-          cS[k] = -INFINITY;
-          cS[4 + k] = -INFINITY;
+      for (int blk = 0; blk < 2; ++blk) {
+        const uint col0 = uint(blk * 16) + c_base;
+        #pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) {
+          if (col0 + uint(k) >= kv_rem) {
+            cS[blk * 8 + k] = -INFINITY;
+            cS[blk * 8 + 4 + k] = -INFINITY;
+          }
         }
       }
     }
 
-    float tm0 = max(max(cS[0], cS[1]), max(cS[2], cS[3]));
-    float tm1 = max(max(cS[4], cS[5]), max(cS[6], cS[7]));
+    float tm0 = max(
+        max(max(cS[0], cS[1]), max(cS[2], cS[3])),
+        max(max(cS[8], cS[9]), max(cS[10], cS[11])));
+    float tm1 = max(
+        max(max(cS[4], cS[5]), max(cS[6], cS[7])),
+        max(max(cS[12], cS[13]), max(cS[14], cS[15])));
     tm0 = max(tm0, simd_shuffle_xor(tm0, 1));
     tm0 = max(tm0, simd_shuffle_xor(tm0, 8));
     tm1 = max(tm1, simd_shuffle_xor(tm1, 1));
     tm1 = max(tm1, simd_shuffle_xor(tm1, 8));
 
-    const float nm0 = max(m0, tm0);
-    const float nm1 = max(m1, tm1);
-    const bool ch = (nm0 > m0) || (nm1 > m1);
-    const float a0 = (m0 == -INFINITY) ? 0.0f : fast::exp2((m0 - nm0) * scale_log2e);
-    const float a1 = (m1 == -INFINITY) ? 0.0f : fast::exp2((m1 - nm1) * scale_log2e);
-    m0 = nm0;
-    m1 = nm1;
-    l0 *= a0;
-    l1 *= a1;
-
-    if (kv > 0u && simd_any(ch)) {
+    const float tsm0 = tm0 * scale_log2e;
+    const float tsm1 = tm1 * scale_log2e;
+    if (is_first) {
+      sm0 = tsm0;
+      sm1 = tsm1;
+    } else if (simd_any((tsm0 > sm0) || (tsm1 > sm1))) {
+      const float nsm0 = max(sm0, tsm0);
+      const float nsm1 = max(sm1, tsm1);
+      const float a0 = fast::exp2(sm0 - nsm0);
+      const float a1 = fast::exp2(sm1 - nsm1);
+      sm0 = nsm0;
+      sm1 = nsm1;
+      l0 *= a0;
+      l1 *= a1;
       #pragma clang loop unroll(full)
       for (int b = 0; b < 8; ++b) {
         cO[b * 8 + 0] *= a0;
@@ -1596,17 +1582,20 @@ kernel void flash_attn_nax(
       }
     }
 
-    const float ms0 = -m0 * scale_log2e;
-    const float ms1 = -m1 * scale_log2e;
+    const float ms0 = -sm0;
+    const float ms1 = -sm1;
     float tl0 = 0.0f, tl1 = 0.0f;
     #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) {
-      const float p0 = fast::exp2(fma(cS[k], scale_log2e, ms0));
-      const float p1 = fast::exp2(fma(cS[4 + k], scale_log2e, ms1));
-      tl0 += p0;
-      tl1 += p1;
-      cP[k] = AttnT(p0);
-      cP[4 + k] = AttnT(p1);
+    for (int blk = 0; blk < 2; ++blk) {
+      #pragma clang loop unroll(full)
+      for (int k = 0; k < 4; ++k) {
+        const float p0 = fast::exp2(fma(cS[blk * 8 + k], scale_log2e, ms0));
+        const float p1 = fast::exp2(fma(cS[blk * 8 + 4 + k], scale_log2e, ms1));
+        tl0 += p0;
+        tl1 += p1;
+        cP[blk * 8 + k] = AttnT(p0);
+        cP[blk * 8 + 4 + k] = AttnT(p1);
+      }
     }
     tl0 += simd_shuffle_xor(tl0, 1);
     tl0 += simd_shuffle_xor(tl0, 8);
@@ -1614,10 +1603,44 @@ kernel void flash_attn_nax(
     tl1 += simd_shuffle_xor(tl1, 8);
     l0 += tl0;
     l1 += tl1;
+  };
 
+  const uint kv_head = tgid.y / GROUPS_PER_KV;
+  device AttnT* kp = const_cast<device AttnT*>(
+      K + (tgid.z * N_kv * uint(HKV_CONST) + kv_head) * 128u);
+  device AttnT* vp = const_cast<device AttnT*>(
+      V + (tgid.z * N_kv * uint(HKV_CONST * V_STRIDE_MULT) + kv_head) * 128u);
+  const uint full_end = N_kv & ~uint(BK - 1);
+
+  if (full_end > 0u) {
+    {
+      auto tK = KVT(kp, extents<int32_t, 128, BK>(), metal::array<int32_t, 2>{1, K_STRIDE});
+      auto tV = KVT(vp, extents<int32_t, 128, BK>(), metal::array<int32_t, 2>{1, V_STRIDE});
+      op_qk.run(cQ, tK, cS);
+      do_softmax(uint(BK), false, true);
+      op_pv.run(cP, tV, cO);
+      kp += uint(BK * K_STRIDE);
+      vp += uint(BK * V_STRIDE);
+    }
+    for (uint kv = uint(BK); kv < full_end; kv += uint(BK)) {
+      auto tK = KVT(kp, extents<int32_t, 128, BK>(), metal::array<int32_t, 2>{1, K_STRIDE});
+      auto tV = KVT(vp, extents<int32_t, 128, BK>(), metal::array<int32_t, 2>{1, V_STRIDE});
+      op_qk.run(cQ, tK, cS);
+      do_softmax(uint(BK), false, false);
+      op_pv.run(cP, tV, cO);
+      kp += uint(BK * K_STRIDE);
+      vp += uint(BK * V_STRIDE);
+    }
+  }
+  if (full_end < N_kv) {
+    const uint kv_rem = N_kv - full_end;
+    auto tK = tensor<device AttnT, dextents<int32_t, 2>, tensor_inline>(
+        kp, dextents<int32_t, 2>(128, int32_t(kv_rem)), metal::array<int32_t, 2>{1, K_STRIDE});
+    auto tV = tensor<device AttnT, dextents<int32_t, 2>, tensor_inline>(
+        vp, dextents<int32_t, 2>(128, int32_t(kv_rem)), metal::array<int32_t, 2>{1, V_STRIDE});
+    op_qk.run(cQ, tK, cS);
+    do_softmax(kv_rem, true, full_end == 0u);
     op_pv.run(cP, tV, cO);
-    cur ^= 1u;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // Recompute epilogue coordinates after the KV loop to minimize live registers.
@@ -1675,29 +1698,29 @@ kernel void flash_attn_nax(
 
 #define INSTANTIATE_FA_NAX(AT, OT, ATN, OTN)                                                                 \
   template [[host_name("fa_nax_20_5_ungated_" #ATN "_" #OTN)]] kernel void                                   \
-  flash_attn_nax<AT, OT, 8, 20, 5, 4, 1, 0>(                                                                 \
+  flash_attn_nax<AT, OT, 16, 20, 5, 2, 1, 0>(                                                                \
       device const AT*, device const AT*, device const AT*, device OT*, device OT*,                          \
-      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint, uint3);             \
+      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint3);                   \
   template [[host_name("fa_nax_20_5_gated_" #ATN "_" #OTN)]] kernel void                                     \
-  flash_attn_nax<AT, OT, 8, 20, 5, 4, 1, 1>(                                                                 \
+  flash_attn_nax<AT, OT, 16, 20, 5, 2, 1, 1>(                                                                \
       device const AT*, device const AT*, device const AT*, device OT*, device OT*,                          \
-      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint, uint3);             \
+      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint3);                   \
   template [[host_name("fa_nax_20_5_dual_" #ATN "_" #OTN)]] kernel void                                      \
-  flash_attn_nax<AT, OT, 8, 20, 5, 4, 1, 2>(                                                                 \
+  flash_attn_nax<AT, OT, 16, 20, 5, 2, 1, 2>(                                                                \
       device const AT*, device const AT*, device const AT*, device OT*, device OT*,                          \
-      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint, uint3);             \
+      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint3);                   \
   template [[host_name("fa_nax_10_10_ungated_v1_" #ATN "_" #OTN)]] kernel void                               \
-  flash_attn_nax<AT, OT, 4, 10, 10, 1, 1, 0>(                                                                \
+  flash_attn_nax<AT, OT, 16, 10, 10, 1, 1, 0>(                                                               \
       device const AT*, device const AT*, device const AT*, device OT*, device OT*,                          \
-      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint, uint3);             \
+      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint3);                   \
   template [[host_name("fa_nax_10_10_ungated_v3_" #ATN "_" #OTN)]] kernel void                               \
-  flash_attn_nax<AT, OT, 4, 10, 10, 1, 3, 0>(                                                                \
+  flash_attn_nax<AT, OT, 16, 10, 10, 1, 3, 0>(                                                               \
       device const AT*, device const AT*, device const AT*, device OT*, device OT*,                          \
-      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint, uint3);             \
+      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint3);                   \
   template [[host_name("fa_nax_10_10_gated_v1_" #ATN "_" #OTN)]] kernel void                                 \
-  flash_attn_nax<AT, OT, 4, 10, 10, 1, 1, 1>(                                                                \
+  flash_attn_nax<AT, OT, 16, 10, 10, 1, 1, 1>(                                                               \
       device const AT*, device const AT*, device const AT*, device OT*, device OT*,                          \
-      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint, uint3);
+      constant uint&, constant uint&, constant uint&, constant float&, uint, uint, uint3);
 
 INSTANTIATE_FA_NAX(bfloat, bfloat, bf16, bf16);
 INSTANTIATE_FA_NAX(half, half, fp16, fp16);
@@ -1707,10 +1730,12 @@ INSTANTIATE_FA_NAX(bfloat, half, bf16, fp16);
 // ============================================================================
 // Metal 4.0 / Apple10 NAX Dual-GEMM Fused SwiGLU: silu(X @ W1^T) * (X @ W3^T)
 // ============================================================================
-// 64x64x32 tile with 4 SIMD groups (K % 32 == 0): achieves 15.44 TF/s on Apple M5
-// (1.14x faster than 2 * F.linear + silu_mul_ while eliminating both intermediates).
-template <typename T>
-kernel void swiglu_up_nax_64x64(
+// Parameterized tile (K % 32 == 0):
+// - 64x64x32 with 4 SIMD groups for large M (> 48): ~15.2 TF/s on Apple M5
+// - 32x64x32 with 2 SIMD groups for small M (<= 48, e.g. Qwen3-VL / text MLP):
+//   eliminates half the wasted M-tile rows while staying bitwise exact (max_diff == 0).
+template <typename T, int BM, int NSIMD>
+kernel void swiglu_up_nax_k(
     device const T* X [[buffer(0)]],
     device const T* W1 [[buffer(1)]],
     device const T* W3 [[buffer(2)]],
@@ -1719,7 +1744,6 @@ kernel void swiglu_up_nax_64x64(
     constant int& N [[buffer(5)]],
     constant int& K [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]]) {
-  constexpr int BM = 64;
   constexpr int BN = 64;
   constexpr int BK = 32;
   const int row = int(tgid.y) * BM;
@@ -1732,7 +1756,7 @@ kernel void swiglu_up_nax_64x64(
 
   constexpr auto desc = matmul2d_descriptor(
       BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroups<4>> op;
+  matmul2d<desc, execution_simdgroups<NSIMD>> op;
 
   using AT = tensor<device T, extents<int32_t, BK, BM>, tensor_inline>;
   using BT = tensor<device T, extents<int32_t, BK, BN>, tensor_inline>;
@@ -1794,10 +1818,16 @@ kernel void swiglu_up_nax_64x64(
   }
 }
 
-template [[host_name("swiglu_up_nax_bf16")]] kernel void swiglu_up_nax_64x64<bfloat>(
+template [[host_name("swiglu_up_nax_bf16")]] kernel void swiglu_up_nax_k<bfloat, 64, 4>(
     device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*,
     constant int&, constant int&, constant int&, uint2);
-template [[host_name("swiglu_up_nax_fp16")]] kernel void swiglu_up_nax_64x64<half>(
+template [[host_name("swiglu_up_nax_fp16")]] kernel void swiglu_up_nax_k<half, 64, 4>(
+    device const half*, device const half*, device const half*, device half*,
+    constant int&, constant int&, constant int&, uint2);
+template [[host_name("swiglu_up_nax_32x64_bf16")]] kernel void swiglu_up_nax_k<bfloat, 32, 2>(
+    device const bfloat*, device const bfloat*, device const bfloat*, device bfloat*,
+    constant int&, constant int&, constant int&, uint2);
+template [[host_name("swiglu_up_nax_32x64_fp16")]] kernel void swiglu_up_nax_k<half, 32, 2>(
     device const half*, device const half*, device const half*, device half*,
     constant int&, constant int&, constant int&, uint2);
 #endif
@@ -1862,9 +1892,21 @@ def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a0 < b1 and b0 < a1
 
 
+def _verify_simd_width(lib) -> int:
+    """Verify the active Metal GPU reports SIMD width 32 (required by 4-SIMD row kernels)."""
+    buf = torch.zeros(1, device="mps", dtype=torch.int32)
+    lib.iris_simd_width(buf, threads=1, group_size=1)
+    width = int(buf.item())
+    if width != 32:
+        raise RuntimeError(f"Iris Metal kernels require SIMD width 32 (got {width})")
+    return width
+
+
 @cache
 def _library():
-    return torch.mps.compile_shader(_SOURCE)
+    lib = torch.mps.compile_shader(_SOURCE)
+    _verify_simd_width(lib)
+    return lib
 
 
 @cache
@@ -2454,8 +2496,15 @@ def swiglu_up_nax(
             out_buf = out
         suffix = _SHORT_TYPES[x.dtype]
         gx = (n_out + 63) // 64
-        gy = (m_rows + 63) // 64
-        getattr(_library(), f"swiglu_up_nax_{suffix}")(
+        if m_rows <= 48:
+            gy = (m_rows + 31) // 32
+            kname = f"swiglu_up_nax_32x64_{suffix}"
+            tg_threads = 64
+        else:
+            gy = (m_rows + 63) // 64
+            kname = f"swiglu_up_nax_{suffix}"
+            tg_threads = 128
+        getattr(_library(), kname)(
             x_c,
             w1_c,
             w3_c,
@@ -2463,8 +2512,8 @@ def swiglu_up_nax(
             m_rows,
             n_out,
             k_in,
-            threads=[gx * 128, gy, 1],
-            group_size=[128, 1, 1],
+            threads=[gx * tg_threads, gy, 1],
+            group_size=[tg_threads, 1, 1],
         )
         return out_buf
 
@@ -2741,10 +2790,10 @@ def flash_attn_gqa_gated(
             attn_tag = _SHORT_TYPES[q_nhd.dtype]
             out_tag = _SHORT_TYPES[target_dtype]
             if is_trunk_gqa4:
-                nsimd, q_heads_tg = 8, 4
+                nsimd, q_heads_tg = 16, 2
                 kname = f"fa_nax_20_5_{mode_tag}_{attn_tag}_{out_tag}"
             else:
-                nsimd, q_heads_tg = 4, 1
+                nsimd, q_heads_tg = 16, 1
                 kname = f"fa_nax_10_10_{mode_tag}_v{v_mult}_{attn_tag}_{out_tag}"
             q_tiles_tg = nsimd // q_heads_tg
             gx = (n_q + q_tiles_tg * 16 - 1) // (q_tiles_tg * 16)
