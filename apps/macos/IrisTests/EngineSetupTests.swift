@@ -150,6 +150,49 @@ final class EngineSetupTests: XCTestCase {
         XCTAssertEqual(runsAfterReprobe, 1)
     }
 
+    func testMovedVirtualEnvironmentWithBrokenShebangUsesSiblingPython() throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let script = URL(fileURLWithPath: folder + "/bin/iris-metal")
+        let siblingPython = URL(fileURLWithPath: folder + "/bin/python")
+        try makeExecutable(siblingPython.path)
+        try Data("#!/nonexistent/old-venv/bin/python\nimport sys\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let invocation = EngineController.launchInvocation(for: script, arguments: ["serve", "--port", "8765"])
+        XCTAssertEqual(invocation.executable.resolvingSymlinksInPath(), siblingPython.resolvingSymlinksInPath())
+        XCTAssertEqual(invocation.arguments, [script.path, "serve", "--port", "8765"])
+    }
+
+    func testLoopbackPortProbingDetectsOccupiedPortAndFindsFreeOne() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(fd, 1), 0)
+        var assigned = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        let occupiedPort = Int(UInt16(bigEndian: assigned.sin_port))
+        XCTAssertFalse(EngineController.canBindLoopback(port: occupiedPort))
+        let freePort = try XCTUnwrap(EngineController.findFreeLoopbackPort())
+        XCTAssertNotEqual(freePort, occupiedPort)
+    }
+
     // MARK: - Installer
 
     func testInstallerParsesChecksumsAndVersions() {
@@ -271,6 +314,46 @@ final class EngineSetupTests: XCTestCase {
         while manager.problem == nil, ContinuousClock.now < refusal { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertNotNil(manager.problem)
         XCTAssertNil(manager.download)
+    }
+
+    func testLegacyEngine404OnModelsFallsBackToCacheScan() async throws {
+        // Pointing EngineClient at a minimal loopback HTTP server answering 404 to /v1/models
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(listen(fd, 1), 0)
+        var assigned = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        let port = Int(UInt16(bigEndian: assigned.sin_port))
+        DispatchQueue.global().async {
+            let clientFD = accept(fd, nil, nil)
+            guard clientFD >= 0 else { return }
+            var buf = [UInt8](repeating: 0, count: 1024)
+            _ = read(clientFD, &buf, buf.count)
+            let body = #"{"error":"unknown endpoint"}"#
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            _ = resp.withCString { write(clientFD, $0, resp.utf8.count) }
+            close(clientFD)
+        }
+        let manager = ModelManager()
+        await manager.refresh(client: EngineClient(port: port))
+        XCTAssertTrue(manager.isLegacy)
+        XCTAssertNil(manager.catalog)
     }
 
     func testSetupStringsAreTranslated() throws {

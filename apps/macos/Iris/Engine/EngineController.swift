@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 
@@ -20,9 +21,9 @@ final class EngineController {
     /// The last lines the engine printed, for diagnosing a slow or failed start.
     private(set) var logTail: [String] = []
 
-    var client: EngineClient { EngineClient(port: port) }
+    var client: EngineClient { EngineClient(port: activePort ?? port) }
 
-    static let portRange = 1024...65535
+    nonisolated static let portRange = 1024...65535
 
     private let defaults: UserDefaults
 
@@ -38,7 +39,10 @@ final class EngineController {
             let port = stored as? Int ?? (stored as? String).flatMap { Int($0) } ?? 8765
             return port.clamped(to: Self.portRange)
         }
-        set { defaults.set(newValue.clamped(to: Self.portRange), forKey: "enginePort") }
+        set {
+            defaults.set(newValue.clamped(to: Self.portRange), forKey: "enginePort")
+            activePort = nil
+        }
     }
 
     /// An explicit path to the `iris-metal` executable; empty means search the usual places.
@@ -51,6 +55,7 @@ final class EngineController {
     }
 
     private var process: Process?
+    private(set) var activePort: Int?
     private var launchedExecutablePath: String?
     private var crashedExecutablePath: String?
     private var connectionID: UUID?
@@ -193,6 +198,7 @@ final class EngineController {
             if !process.isRunning { self.process = nil }
         }
         state = .stopped
+        activePort = nil
         health = nil
     }
 
@@ -249,9 +255,16 @@ final class EngineController {
         logTail = []
         stopping = false
         launchedExecutablePath = executable.resolvingSymlinksInPath().path
+        if defaults.object(forKey: "enginePort") == nil, healthCheck == nil, !Self.canBindLoopback(port: port) {
+            activePort = Self.findFreeLoopbackPort()
+        } else {
+            activePort = nil
+        }
+        let targetPort = activePort ?? port
+        let invocation = Self.launchInvocation(for: executable, arguments: ["serve", "--port", String(targetPort)])
         let process = Process()
-        process.executableURL = executable
-        process.arguments = ["serve", "--port", String(port)]
+        process.executableURL = invocation.executable
+        process.arguments = invocation.arguments
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
@@ -298,8 +311,62 @@ final class EngineController {
     }
 
     private func probeHealth() async throws -> EngineHealth {
-        if let healthCheck { return try await healthCheck(port) }
-        return try await client.health()
+        let targetPort = activePort ?? port
+        if let healthCheck { return try await healthCheck(targetPort) }
+        return try await EngineClient(port: targetPort).health()
+    }
+
+    /// Recovers moved Python virtual environments whose console script shebang still names the old path.
+    nonisolated static func launchInvocation(
+        for executable: URL, arguments: [String], fileManager: FileManager = .default
+    ) -> (executable: URL, arguments: [String]) {
+        if let handle = try? FileHandle(forReadingFrom: executable),
+           let head = try? handle.read(upToCount: 512),
+           let firstLine = String(decoding: head, as: UTF8.self).split(whereSeparator: \.isNewline).first,
+           firstLine.hasPrefix("#!") {
+            let shebang = firstLine.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            let interpreter = String(shebang.split(whereSeparator: \.isWhitespace).first ?? "")
+            if !interpreter.isEmpty, interpreter != "/usr/bin/env", !fileManager.isExecutableFile(atPath: interpreter) {
+                let sibling = executable.deletingLastPathComponent().appending(path: "python")
+                if fileManager.isExecutableFile(atPath: sibling.path) {
+                    return (sibling, [executable.path] + arguments)
+                }
+            }
+        }
+        return (executable, arguments)
+    }
+
+    nonisolated static func canBindLoopback(port: Int) -> Bool {
+        bindLoopback(port: UInt16(port.clamped(to: portRange))) != nil
+    }
+
+    nonisolated static func findFreeLoopbackPort() -> Int? {
+        bindLoopback(port: 0)
+    }
+
+    private nonisolated static func bindLoopback(port: UInt16) -> Int? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { return nil }
+        var assigned = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &assigned) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        return named == 0 ? Int(UInt16(bigEndian: assigned.sin_port)) : nil
     }
 
     private func accept(_ health: EngineHealth) {
