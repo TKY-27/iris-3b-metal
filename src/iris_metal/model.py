@@ -34,17 +34,23 @@ from iris3b.models.blocks.mmdit import MMDiTBlock
 from iris3b.models.blocks.pit import PiTBlock
 from iris3b.models.blocks.single_stream import SingleStreamBlock
 from iris3b.models.dit import IrisDiT
-from iris3b.nn.embeddings import trim_shape_cache
-from iris3b.nn.modulation import gated_attn_transpose_, silu_mul_
+from iris3b.nn.embeddings import (
+    LayerwiseTextEmbedder,
+    TextEmbedder,
+    TransformerTextEmbedder,
+    trim_shape_cache,
+)
 from iris3b.nn.norms import RMSNorm
 from iris3b.nn.rope import rope_1d, rope_2d
 from iris_metal.kernels import (
     HEAD_DIM,
+    gated_attn_transpose_,
     gated_residual_rms_norm_,
     pixel_embed_norm,
     pixel_mlp_,
     qk_norm_rope_nhd,
     rms_norm_modulate,
+    silu_mul_,
 )
 
 
@@ -55,6 +61,39 @@ def linear(x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
 
 def swiglu(x: torch.Tensor, mlp: nn.Module) -> torch.Tensor:
     return linear(silu_mul_(linear(x, mlp.w1), linear(x, mlp.w3)), mlp.w2)
+
+
+def _add_mod_bias(core: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """Add a per-block bias while keeping batch-broadcast stride 0 for CFG."""
+    if core.shape[0] > 1 and core.stride(0) == 0:
+        return (core[:1] + bias).expand(core.shape[0], -1, -1)
+    return core + bias
+
+
+def _compact_pad_prefix(states: torch.Tensor, mask: torch.Tensor | None, n_total: int) -> int | None:
+    """Return ``k`` when every position ``>= k`` is a zero-state pad token and at least
+    two pad positions can be collapsed into one representative; else ``None``.
+
+    Inspects CPU tensors only so calling it never triggers a GPU synchronization.
+    """
+    if (
+        n_total < 2
+        or states.device.type != "cpu"
+        or mask is None
+        or mask.device.type != "cpu"
+        or mask.ndim != 2
+        or mask.shape[0] != states.shape[0]
+        or mask.shape[1] < n_total
+    ):
+        return None
+    any_real = mask[:, :n_total].bool().any(dim=0)
+    real_idx = any_real.nonzero(as_tuple=False)
+    k = int(real_idx[-1].item()) + 1 if real_idx.numel() > 0 else 0
+    if n_total - k < 2:
+        return None
+    if states[:, k:n_total].any():
+        return None
+    return k
 
 
 class RopeTable:
@@ -146,14 +185,38 @@ class MetalIris:
         """Encoder states ``[B, T, layers, dim]`` -> trunk text tokens ``[B, T, D]`` (FP32).
 
         The adapter is evaluated with the upstream modules under autocast, the
-        same arithmetic as the reference sampler, once per prompt.
+        same arithmetic as the reference sampler, once per prompt. Trailing
+        zero-state pad tokens are pad-equivariant in ``y_embedder`` (no RoPE or
+        positional embedding before ``y_pos_embedding``), so they collapse to
+        one representative pad token and expand back before adding
+        ``y_pos_embedding``.
         """
         dit, n = self.dit, self.cfg.text_len
+        n_total = min(states.shape[1], n)
+        embedder = dit.y_embedder
+        needs_mask = not isinstance(embedder, TextEmbedder)
+        compact_k = (
+            _compact_pad_prefix(states, mask, n_total)
+            if isinstance(embedder, (LayerwiseTextEmbedder, TransformerTextEmbedder, TextEmbedder))
+            else None
+        )
         low_precision = self.text_dtype != torch.float32
         with torch.autocast(self.device.type, dtype=self.text_dtype, enabled=low_precision):
             # FP32 states, as the reference sampler casts them to the weight dtype
-            tokens = dit.y_embedder(states[:, :n].to(self.device, torch.float32), mask[:, :n].to(self.device))
-        return tokens.float() + dit.y_pos_embedding[:, : tokens.shape[1]].float()
+            if compact_k is not None:
+                s_in = states[:, : compact_k + 1].to(self.device, torch.float32)
+                tokens = (
+                    embedder(s_in, mask[:, : compact_k + 1].to(self.device)) if needs_mask else embedder(s_in)
+                )
+                pad_tok = tokens[:, compact_k : compact_k + 1].expand(-1, n_total - compact_k, -1)
+                tokens = pad_tok if compact_k == 0 else torch.cat([tokens[:, :compact_k], pad_tok], dim=1)
+            else:
+                s_in = states[:, :n_total].to(self.device, torch.float32)
+                tokens = embedder(s_in, mask[:, :n_total].to(self.device)) if needs_mask else embedder(s_in)
+        tokens = tokens.float()
+        if dit.y_pos_embedding is not None:
+            return tokens + dit.y_pos_embedding[:, : tokens.shape[1]].float()
+        return tokens.contiguous()
 
     def _rope(self, grid: tuple[int, int], n_text: int) -> tuple[RopeTable, RopeTable]:
         """(trunk ``[text | image]`` table, pixel-stage image table) for a patch grid."""
@@ -227,7 +290,7 @@ class MetalIris:
             tokens = self._single_block(block, tokens, n_text, cores["adaln_img"], rope, last)
         image = tokens  # the final block returns image rows only
 
-        s_cond = F.silu(t_emb + image).reshape(batch * grid[0] * grid[1], -1)
+        s_cond = F.silu(t_emb + image).to(self.pixel_dtype).reshape(batch * grid[0] * grid[1], -1)
         blocks = dit.pixel_blocks
         pixels, h = pixel_embed_norm(
             x_in, dit.pixel_embedder, blocks[0].norm1.weight, blocks[0].norm1.eps, self.pixel_dtype
@@ -314,8 +377,8 @@ class MetalIris:
         shared_image: bool = False,
     ) -> None:
         """Updates the FP32 image ``x`` and text ``y`` streams in place."""
-        mods_x = cores["adaln_img"] + block.adaln_img.bias
-        mods_y = cores["adaln_txt"] + block.adaln_txt.bias
+        mods_x = _add_mod_bias(cores["adaln_img"], block.adaln_img.bias)
+        mods_y = _add_mod_bias(cores["adaln_txt"], block.adaln_txt.bias)
         xs1, xc1, xg1, xs2, xc2, xg2 = mods_x.chunk(6, dim=-1)
         ys1, yc1, yg1, ys2, yc2, yg2 = mods_y.chunk(6, dim=-1)
         attn = block.attn
@@ -325,13 +388,14 @@ class MetalIris:
         batch = x.shape[0]
         q = x.new_empty(batch, n_tokens, attn.num_heads, HEAD_DIM, dtype=self.attention_dtype)
         k = x.new_empty(batch, n_tokens, attn.num_kv_heads, HEAD_DIM, dtype=self.attention_dtype)
+        v = x.new_empty(batch, n_tokens, attn.num_kv_heads * HEAD_DIM, dtype=self.attention_dtype)
         self._heads_nhd(
             linear(hy, attn.q_proj_y), attn.q_norm_y, rope, attn.num_heads, out=q, offset=0, cis_offset=0
         )
         self._heads_nhd(
             linear(hy, attn.k_proj_y), attn.k_norm_y, rope, attn.num_kv_heads, out=k, offset=0, cis_offset=0
         )
-        v_y = linear(hy, attn.v_proj_y)
+        v[:, :n_text].copy_(linear(hy, attn.v_proj_y))
 
         if shared_image:
             hx1 = self._norm_modulate(x[:1], block.norm_x1, xs1[:1], xc1[:1])
@@ -355,8 +419,7 @@ class MetalIris:
             )
             q[1, n_text:].copy_(q[0, n_text:])
             k[1, n_text:].copy_(k[0, n_text:])
-            v_x = linear(hx1, attn.v_proj_x).expand(2, -1, -1)
-            v = torch.cat([v_y, v_x], dim=1)
+            v[:, n_text:].copy_(linear(hx1, attn.v_proj_x))
             gate_x_logits = linear(hx1, block.attn_gate_x).repeat(2, 1, 1)
         else:
             hx = self._norm_modulate(x, block.norm_x1, xs1, xc1)
@@ -378,7 +441,7 @@ class MetalIris:
                 offset=n_text,
                 cis_offset=n_text,
             )
-            v = torch.cat([v_y, linear(hx, attn.v_proj_x)], dim=1)
+            v[:, n_text:].copy_(linear(hx, attn.v_proj_x))
             gate_x_logits = linear(hx, block.attn_gate_x)
 
         out = self._sdpa(q, k, v)
@@ -402,7 +465,7 @@ class MetalIris:
     ) -> torch.Tensor:
         """``tokens``: FP32 ``[B, T + L, D]``, updated in place. With ``image_only``
         the text rows still feed attention but are dropped from the output."""
-        s1, c1, g1, s2, c2, g2 = (core + block.adaln.bias).chunk(6, dim=-1)
+        s1, c1, g1, s2, c2, g2 = _add_mod_bias(core, block.adaln.bias).chunk(6, dim=-1)
         h = self._norm_modulate(tokens, block.norm1, s1, c1)
         inplace_qk = self.dtype == self.attention_dtype
         if image_only:
@@ -467,5 +530,13 @@ class MetalIris:
         mods = linear(cond, block.adaln).unflatten(1, (block.pixels_per_patch, -1))
         mlp = block.mlp
         return pixel_mlp_(
-            pixels, out, mods, block.norm2.weight, mlp.fc1, mlp.fc2, next_norm.weight, next_norm.eps
+            pixels,
+            out,
+            mods,
+            block.norm2.weight,
+            mlp.fc1,
+            mlp.fc2,
+            next_norm.weight,
+            next_norm.eps,
+            out=h if h.shape == pixels.shape else None,
         )

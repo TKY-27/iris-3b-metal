@@ -123,6 +123,49 @@ def test_turbo_pipeline_raises_on_non_finite_output(tmp_path, monkeypatch):
     assert pipe.last_metadata is None
 
 
+def test_turbo_metal_iris_loop_matches_generate_few_step_and_rejects_non_finite(tmp_path, monkeypatch):
+    from iris_metal.model import MetalIris
+    from iris_metal.pipeline import to_images
+    from test_metal_engine import _inputs, _randomized_model
+
+    _pipeline(tmp_path, monkeypatch)
+    write_distill(tmp_path)
+    pipe = IrisPipeline(tmp_path, device="cpu")
+    dit = _randomized_model()
+    engine = pipe._engine = MetalIris(dit, attention_dtype=torch.float32)
+    _, _, states, mask = _inputs(batch=1)
+    pipe._encodings["cat"] = (states, mask)
+
+    actual = pipe(["cat"], height=16, width=24, seed=11)[0]
+
+    # Compare against generate_few_step driving the exact same MetalIris velocity predictor.
+    cond = engine.encode_text(states, mask)
+
+    class Wrapped:
+        cfg = dit.cfg
+
+        def parameters(self):
+            return dit.parameters()
+
+        def __call__(self, x, t, y, y_mask):
+            return SimpleNamespace(x=engine(x, t, cond))
+
+    class Enc:
+        def encode(self, prompts):
+            return SimpleNamespace(embeddings=states, mask=mask)
+
+    noise = torch.randn(1, 3, 16, 24, generator=torch.Generator().manual_seed(11))
+    ref = generate_few_step(Wrapped(), Enc(), ["cat"], 16, 24, list(TURBO_SIGMAS), device="cpu", noise=noise)
+    expected = to_images(ref, clamped=True)[0]
+    assert actual.tobytes() == expected.tobytes()
+
+    # Non-finite MetalIris output must raise FloatingPointError before clamping.
+    monkeypatch.setattr(MetalIris, "__call__", lambda self, x, t, text: torch.full_like(x, float("inf")))
+    with pytest.raises(FloatingPointError):
+        pipe(["cat"], height=16, width=24, seed=11)
+    assert pipe.last_metadata is None
+
+
 def test_distill_recipe_rejects_modified_schedule_or_stochastic_mode(tmp_path):
     assert load_sigmas(tmp_path) is None
     write_distill(tmp_path)
@@ -158,19 +201,29 @@ def test_turbo_pipeline_uses_only_positive_prompt_and_reports_four_steps(tmp_pat
 
 
 def test_turbo_reuses_exact_prepared_text_across_requests_and_cancel(tmp_path, monkeypatch):
+    from iris_metal.model import MetalIris
     from test_metal_engine import _inputs, _randomized_model
 
     _pipeline(tmp_path, monkeypatch)
     write_distill(tmp_path)
     pipe = IrisPipeline(tmp_path, device="cpu")
-    model = pipe._engine = _randomized_model()
+    dit = _randomized_model()
+    for module in dit.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.to(torch.bfloat16)
+    pipe._engine = MetalIris(dit, attention_dtype=torch.bfloat16)
     _, _, states, mask = _inputs(batch=1)
     pipe._encodings["cat"] = (states, mask)
     calls = []
-    handle = model.y_embedder.register_forward_hook(lambda *_: calls.append(1))
+    handle = dit.y_embedder.register_forward_hook(lambda *_: calls.append(1))
     try:
-        expected = pipe(["cat"], height=16, width=32, seed=5)[0].tobytes()
+        steps = []
+        expected = pipe(["cat"], height=16, width=32, seed=5, on_step=lambda *s: steps.append(s))[0].tobytes()
+        assert steps == [(1, 4), (2, 4), (3, 4), (4, 4)]
         assert len(calls) == 1
+        assert pipe.last_metadata["sigmas"] == list(TURBO_SIGMAS)
+        assert "upstream_revision" in pipe.last_metadata
+        assert "distill_sha256" in pipe.last_metadata
 
         def cancel(*_):
             raise RuntimeError("cancelled")
@@ -274,6 +327,8 @@ def test_turbo_cancelled_step_does_not_poison_next_request(tmp_path, monkeypatch
 
 def test_turbo_loader_preserves_bf16_linear_storage(tmp_path, monkeypatch):
     import iris_metal.pipeline as module
+    from iris_metal.model import MetalIris
+    from test_metal_engine import _randomized_model
 
     _pipeline(tmp_path, monkeypatch)
     write_distill(tmp_path)
@@ -281,11 +336,18 @@ def test_turbo_loader_preserves_bf16_linear_storage(tmp_path, monkeypatch):
 
     def load(*args, **kwargs):
         calls.append(kwargs["dtype"])
-        return ToyModel()
+        dit = _randomized_model()
+        for m in dit.modules():
+            if isinstance(m, torch.nn.Linear):
+                m.to(kwargs["dtype"])
+        return dit
 
     monkeypatch.setattr(module, "load_dit", load)
     pipe = IrisPipeline(tmp_path, device="cpu")
     assert pipe.engine is pipe.engine
+    assert isinstance(pipe.engine, MetalIris)
+    assert pipe.engine.dtype == torch.bfloat16
+    assert pipe.engine.attention_dtype == torch.bfloat16
     assert calls == [torch.bfloat16]
 
 

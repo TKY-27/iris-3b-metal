@@ -7,15 +7,19 @@ from safetensors.torch import save_file
 from iris3b.config import Config, ModelConfig, PixelStageConfig
 from iris3b.models.dit import IrisDiT
 from iris_metal.kernels import (
+    _pixel_pos_1d,
+    gated_attn_transpose_,
     gated_residual_rms_norm_,
+    pixel_embed_norm,
     pixel_mlp_,
     pixel_rms_norm,
     qk_norm_rope,
     qk_norm_rope_reference,
     rms_norm_modulate,
+    silu_mul_,
 )
 from iris_metal.loading import linear_dtypes, load_dit
-from iris_metal.model import MetalIris, require_finite
+from iris_metal.model import MetalIris, _add_mod_bias, require_finite
 
 # GitHub's macOS runners have a virtual GPU on which some MPS kernels neither compile nor
 # match an Apple Silicon GPU; CI sets IRIS_SKIP_GPU_TESTS.
@@ -89,68 +93,6 @@ def test_non_square_grid_matches_upstream():
         engine = MetalIris(model)
         actual = engine(x, t, engine.encode_text(states, mask))
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
-
-
-@pytest.mark.parametrize("bf16_linears", [False, True])
-@pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
-def test_prepared_conditioning_is_exact_and_request_local(batch, device, bf16_linears):
-    model = _randomized_model()
-    if bf16_linears:  # Turbo's production storage
-        for module in model.modules():
-            if isinstance(module, torch.nn.Linear):
-                module.to(torch.bfloat16)
-    model = model.to(device)
-    autocast = device == "mps" or bf16_linears
-    x, t, states, mask = (value.to(device) for value in _inputs(batch=batch))
-    x = x[..., :16]
-    adapter_calls = []
-    core_calls = {name: [] for name in model.modulation_cores}
-    handles = [model.y_embedder.register_forward_hook(lambda *_: adapter_calls.append(1))]
-    for name, core in model.modulation_cores.items():
-        handles.append(core.register_forward_hook(lambda *_, name=name: core_calls[name].append(1)))
-    try:
-        with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
-            prepared = model.embed_text(states, mask)
-            original = prepared.clone()
-            for timestep in (t, t + 63):
-                adapter_calls.clear()
-                for calls in core_calls.values():
-                    calls.clear()
-                actual = model(
-                    x,
-                    timestep,
-                    states,
-                    y_mask=mask,
-                    prepared_text=prepared,
-                    precompute_modulation=True,
-                ).x
-                assert not adapter_calls
-                assert all(len(calls) == 1 for calls in core_calls.values())
-                expected = model(x, timestep, states, y_mask=mask).x
-                assert torch.isfinite(actual).all() and _bits(actual).equal(_bits(expected))
-                assert _bits(prepared).equal(_bits(original))
-            # Equal shapes must not alias different prompts.
-            changed_states = states + 0.25
-            changed = model.embed_text(changed_states, mask)
-            assert not torch.equal(changed, prepared)
-            actual = model(
-                x, t, changed_states, y_mask=mask, prepared_text=changed, precompute_modulation=True
-            ).x
-            expected = model(x, t, changed_states, y_mask=mask).x
-            assert torch.isfinite(actual).all() and _bits(actual).equal(_bits(expected))
-    finally:
-        for handle in handles:
-            handle.remove()
-
-
-def test_prepared_conditioning_rejects_training_and_gradients():
-    model = _randomized_model()
-    x, t, states, mask = _inputs()
-    with pytest.raises(ValueError, match="no-grad inference"):
-        model(x, t, states, y_mask=mask, precompute_modulation=True)
-    with torch.no_grad(), pytest.raises(ValueError, match="no-grad inference"):
-        model.train()(x, t, states, y_mask=mask, precompute_modulation=True)
 
 
 DTYPES = [torch.float32, torch.bfloat16, torch.float16]
@@ -441,50 +383,6 @@ def test_rms_norm_inference_reuses_one_fp32_copy_bitwise(device, dtype):
     assert all(_bits(a).equal(_bits(e)) for a, e in zip(actual, expected, strict=True))
 
 
-@pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
-def test_shared_autocast_operands_are_exact_and_cast_once(batch, device, monkeypatch):
-    import iris3b.models.blocks.mmdit as mmdit
-    import iris3b.models.blocks.single_stream as single_stream
-    import iris3b.nn.mlp as mlp
-
-    model = _randomized_model()
-    for module in model.modules():
-        if isinstance(module, torch.nn.Linear):
-            module.to(torch.bfloat16)  # BF16 storage, as the Turbo loader keeps
-    model = model.to(device).requires_grad_(False)
-    x, t, states, mask = (v.to(device) for v in _inputs(batch=batch))
-
-    def forward():
-        with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16):
-            prepared = model.embed_text(states, mask)
-            return model(x, t, states, y_mask=mask, prepared_text=prepared, precompute_modulation=True).x
-
-    shared, shared_copies = forward(), _count_copies(forward)
-    for module in (mlp, mmdit, single_stream):
-        monkeypatch.setattr(module, "autocast_operand", lambda tensor: tensor)
-    separate, separate_copies = forward(), _count_copies(forward)
-    assert _bits(shared).equal(_bits(separate))
-    assert shared_copies < separate_copies
-    with torch.autocast(device, dtype=torch.bfloat16):  # autograd keeps upstream casts
-        assert mlp.autocast_operand(x) is x
-
-
-def test_autocast_operand_only_casts_under_no_grad_autocast():
-    from iris3b.nn.mlp import autocast_operand
-
-    x = torch.randn(3, 8)
-    with torch.no_grad():
-        assert autocast_operand(x) is x
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            assert autocast_operand(x).dtype == torch.bfloat16
-            assert autocast_operand(x.double()).dtype == torch.float64
-            linear = torch.nn.Linear(8, 4)  # FP32 master weights stay valid
-            assert _bits(linear(autocast_operand(x))).equal(_bits(linear(x)))
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        assert autocast_operand(x) is x
-
-
 def test_solver_reuses_one_cfg_text_batch_only_when_asked():
     from iris3b.flow.solver import FlowDPMSolver
 
@@ -558,116 +456,44 @@ def test_loading_stops_between_tensors_without_a_partial_model(tmp_path):
 
 
 @requires_mps
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize(("batch", "tokens", "width"), [(1, 4396, 2560), (2, 300, 2560), (3, 7, 256)])
-def test_fused_norm_tails_are_bitwise_eager(dtype, batch, tokens, width, monkeypatch):
-    import iris3b.nn.modulation as modulation
-    from iris3b.nn.norms import RMSNorm
+@pytest.mark.parametrize("final_block_text", ["keep", "drop"])
+def test_metal_iris_bf16_turbo_matches_upstream_autocast(tmp_path, final_block_text):
+    """Unified MetalIris in BF16 (Turbo's production path) vs upstream BF16 autocast."""
+    from dataclasses import replace
 
-    gen = torch.Generator().manual_seed(width + tokens)
-    norm = RMSNorm(width).to("mps")
+    cfg = replace(RELEASED_TOPOLOGY, final_block_text=final_block_text)
+    torch.manual_seed(5)
+    model = IrisDiT(cfg).eval()
     with torch.no_grad():
-        norm.weight.copy_(torch.rand(width, generator=gen) + 0.5)
-    x = (torch.randn(batch, tokens, width, generator=gen) * 3).to("mps", dtype)
-    x[0, 0, :4] = torch.tensor([-0.0, 0.0, -0.0, 1e-30])
-    x[0, -1] = 0.0  # an all-zero row
-    shift, scale, gate = torch.randn(batch, 1, 6 * width, generator=gen).to("mps").chunk(6, dim=-1)[:3]
-    residual = torch.randn(batch, tokens, width, generator=gen).to("mps")
-    branch = (torch.randn(batch, tokens, width, generator=gen) * 4).to("mps", torch.bfloat16)
-    fused = []
-    original = modulation._fused
-    monkeypatch.setattr(modulation, "_fused", lambda *a: fused.append(a[0]) or original(*a))
+        for param in model.parameters():
+            param.add_(torch.randn_like(param) * 0.05)
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, tmp_path / "model.safetensors")
+    x, t, states, mask = _inputs(batch=1)
     with torch.no_grad():
-        actual = modulation.norm_modulate(norm, x, shift, scale)
-        expected = modulation.modulate(norm(x), shift, scale)
-        assert _bits(actual).equal(_bits(expected)) and torch.isfinite(actual).all()
-        actual = modulation.gated_norm_residual(residual, gate, norm, branch)
-        assert _bits(actual).equal(_bits(residual + gate * norm(branch)))
-    assert len(fused) == 2
-    with torch.no_grad():  # unsupported inputs take the eager expressions
-        modulation.norm_modulate(norm, x.half(), shift, scale)
-        modulation.norm_modulate(torch.nn.Identity(), x, shift, scale)
-        misaligned = torch.randn(batch * width + 1, device="mps")[1:].view(batch, 1, width)
-        modulation.norm_modulate(norm, x, misaligned, scale)
-        modulation.gated_norm_residual(residual.bfloat16(), gate, norm, branch)
-        modulation.norm_modulate(norm.cpu(), x.cpu(), shift.cpu(), scale.cpu())
-    modulation.norm_modulate(norm.to("mps"), x, shift, scale)  # autograd on
-    assert len(fused) == 2
-
-
-@requires_mps
-@pytest.mark.parametrize(("rows", "pixels", "width"), [(4096, 256, 16), (5, 16, 16), (3, 7, 256)])
-def test_fused_pixel_tails_are_bitwise_eager(rows, pixels, width, monkeypatch):
-    import iris3b.nn.modulation as modulation
-    from iris3b.nn.norms import RMSNorm
-
-    gen = torch.Generator().manual_seed(rows + width)
-    norm = RMSNorm(width).to("mps")
-    with torch.no_grad():
-        norm.weight.copy_(torch.rand(width, generator=gen) + 0.5)
-    x = (torch.randn(rows, pixels, width, generator=gen) * 3).to("mps", torch.bfloat16)
-    x[0, 0, :4] = torch.tensor([-0.0, 0.0, -0.0, 1e-30])
-    x[0, -1] = 0.0  # an all-zero row
-    branch = (torch.randn(rows, pixels, width, generator=gen) * 4).to("mps", torch.bfloat16)
-    mods = torch.randn(rows, pixels, 4 * width, generator=gen).to("mps", torch.bfloat16)
-    fused = []
-    original = modulation._elementwise_out
-    monkeypatch.setattr(modulation, "_elementwise_out", lambda *a: fused.append(a[0]) or original(*a))
-    with torch.no_grad():
-        for scale, shift in (mods.chunk(4, dim=-1)[:2], mods.chunk(4, dim=-1)[2:]):
-            actual = modulation.modulated_residual(x, branch, shift, scale)
-            assert _bits(actual).equal(_bits(x + modulation.modulate(branch, shift, scale)))
+        exact = model(x, t, states, y_mask=mask).x
+        gpu = [x.to("mps"), t.to("mps"), states.to("mps")]
+        upstream = model.to("mps")
         with torch.autocast("mps", dtype=torch.bfloat16):
-            actual = modulation.norm_operand(norm, x)
-            assert actual.dtype == torch.bfloat16 and _bits(actual).equal(_bits(norm(x).bfloat16()))
-    assert fused == ["modulated_residual"] * 2 + ["norm_operand"]
-    with torch.no_grad():  # unsupported inputs take the eager expressions
-        scale, shift = mods.chunk(4, dim=-1)[:2]
-        modulation.modulated_residual(x.float(), branch, shift, scale)
-        modulation.modulated_residual(x, branch, shift, scale.contiguous())
-        modulation.modulated_residual(x.cpu(), branch.cpu(), shift.cpu(), scale.cpu())
-        assert modulation.norm_operand(norm, x).dtype == torch.float32  # no autocast
-        with torch.autocast("mps", dtype=torch.float16):
-            modulation.norm_operand(norm, x)
-        with torch.autocast("mps", dtype=torch.bfloat16):
-            modulation.norm_operand(torch.nn.Identity(), x)
-            modulation.norm_operand(norm, x.float())
-    with torch.autocast("mps", dtype=torch.bfloat16):  # autograd on
-        modulation.norm_operand(norm, x)
-        modulation.modulated_residual(x, branch, shift, scale)
-    assert len(fused) == 3
-
-
-@requires_mps
-@pytest.mark.parametrize("batch", [1, 2])
-def test_fused_norm_tails_keep_the_prepared_forward_bitwise(batch, monkeypatch):
-    import iris3b.nn.modulation as modulation
-
-    model = _randomized_model()
-    for module in model.modules():
-        if isinstance(module, torch.nn.Linear):
-            module.to(torch.bfloat16)  # Turbo's production storage
-    model = model.to("mps").requires_grad_(False)
-    x, t, states, mask = (v.to("mps") for v in _inputs(batch=batch))
-
-    def forward():
-        with torch.no_grad(), torch.autocast("mps", dtype=torch.bfloat16):
-            prepared = model.embed_text(states, mask)
-            return model(x, t, states, y_mask=mask, prepared_text=prepared, precompute_modulation=True).x
-
-    fused = forward()
-    monkeypatch.setattr(modulation, "_fusable", lambda *args: False)
-    monkeypatch.setattr(modulation, "_elementwise", lambda *args: False)
-    eager = forward()
-    assert torch.isfinite(fused).all() and _bits(fused).equal(_bits(eager))
+            reference = upstream(*gpu, y_mask=mask.to("mps")).x.float().cpu()
+        dit = load_dit(tmp_path, Config(model=cfg), torch.device("mps"), dtype=torch.bfloat16)
+        engine = MetalIris(dit, attention_dtype=torch.bfloat16)
+        assert (engine.dtype, engine.pixel_dtype, engine.text_dtype, engine.attention_dtype) == (
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.bfloat16,
+        )
+        actual = engine(gpu[0], gpu[1], engine.encode_text(states, mask)).cpu()
+    reference_error = _relative_error(reference, exact)
+    assert torch.isfinite(actual).all()
+    assert 0 < reference_error < 0.05
+    assert _relative_error(actual, exact) < 1.2 * reference_error
 
 
 @requires_mps
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("tokens", [7, 8])
 def test_silu_mul_inplace_is_bitwise_exact_including_6826_width(dtype, tokens):
-    from iris3b.nn.modulation import silu_mul_
-
     # Exhaustive check across all 65,536 16-bit patterns paired with random b.
     u16 = torch.arange(65536, dtype=torch.int32).to(torch.int16).to("mps")
     a_all = u16.view(dtype).clone()
@@ -691,25 +517,10 @@ def test_silu_mul_inplace_is_bitwise_exact_including_6826_width(dtype, tokens):
 
 
 @requires_mps
-def test_gelu_bf16_inplace_is_bitwise_exact_on_all_65536_patterns():
-    from iris3b.nn.modulation import gelu_bf16_
-
-    u16 = torch.arange(65536, dtype=torch.int32).to(torch.int16).to("mps")
-    x = u16.view(torch.bfloat16).clone()
-    with torch.no_grad():
-        expected = torch.nn.functional.gelu(x)
-        actual = gelu_bf16_(x)
-    assert actual is x
-    assert _bits(actual).equal(_bits(expected))
-
-
-@requires_mps
 @pytest.mark.parametrize("gate_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("attn_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(("batch", "offset"), [(1, 0), (2, 13)])
 def test_gated_attn_transpose_inplace_is_bitwise_exact(gate_dtype, attn_dtype, batch, offset):
-    from iris3b.nn.modulation import gated_attn_transpose_
-
     gen = torch.Generator().manual_seed(batch + offset)
     heads, n_out, n_attn, head_dim = 4, 19, 37, 128
     gate = (torch.randn(batch, n_out, heads * head_dim, generator=gen) * 3).to("mps", gate_dtype)
@@ -723,114 +534,95 @@ def test_gated_attn_transpose_inplace_is_bitwise_exact(gate_dtype, attn_dtype, b
     assert _bits(actual).equal(_bits(expected))
 
 
-@requires_mps
-def test_qk_norm_rope_operand_is_bitwise_eager_for_inplace_offset_and_qkv():
-    from iris3b.nn.modulation import qk_norm_rope_operand
-    from iris3b.nn.norms import RMSNorm
-    from iris3b.nn.rope import apply_rope, rope_1d
-
-    gen = torch.Generator().manual_seed(19)
-    batch, n_src, heads, head_dim = 2, 23, 4, 128
-    norm = RMSNorm(head_dim).to("mps")
-    with torch.no_grad():
-        norm.weight.copy_(torch.rand(head_dim, generator=gen) + 0.5)
-    cis = rope_1d(head_dim, n_src + 7).to("mps")
-    x = (torch.randn(batch, n_src, heads * head_dim, generator=gen) * 3).to("mps", torch.bfloat16)
-
-    with torch.no_grad(), torch.autocast("mps", dtype=torch.bfloat16):
-        q_eager = norm(x.view(batch, n_src, heads, head_dim))
-        ref, _ = apply_rope(q_eager, q_eager, cis[5 : 5 + n_src])
-        ref_bf16 = ref.to(torch.bfloat16)
-
-        # In-place
-        x_in = x.clone()
-        out_in = qk_norm_rope_operand(x_in, norm, cis, heads, head_dim, cis_offset=5, inplace=True)
-        assert out_in is not None and out_in.data_ptr() == x_in.data_ptr()
-        assert _bits(out_in).equal(_bits(ref_bf16))
-
-        # Offset write into shared buffer
-        shared = torch.zeros(batch, n_src + 7, heads, head_dim, device="mps", dtype=torch.bfloat16)
-        out_off = qk_norm_rope_operand(x, norm, cis, heads, head_dim, out=shared, dst_offset=5, cis_offset=5)
-        assert out_off is shared and _bits(shared[:, 5 : 5 + n_src]).equal(_bits(ref_bf16))
-        assert torch.all(shared[:, :5] == 0)
-
-        # Strided fused QKV slice
-        qkv = torch.randn(batch, n_src, 3 * heads * head_dim, generator=gen).to("mps", torch.bfloat16)
-        qkv[..., heads * head_dim : 2 * heads * head_dim] = x
-        out_strided = qk_norm_rope_operand(
-            qkv, norm, cis, heads, head_dim, col_offset=heads * head_dim, cis_offset=5
-        )
-        assert out_strided is not None and _bits(out_strided).equal(_bits(ref_bf16))
-
-
-@requires_mps
-def test_chunked_pit_block_is_bitwise_exact():
-    from iris3b.models.blocks.pit import PiTBlock
-    from iris3b.nn.rope import rope_2d
-
-    torch.manual_seed(7)
-    block = PiTBlock(
-        hidden_size=16,
-        cond_dim=64,
-        pixels_per_patch=16,
-        attn_hidden_size=256,
-        num_heads=2,
-        modulation="post",
-    ).eval()
-    with torch.no_grad():
-        for p in block.parameters():
-            p.add_(torch.randn_like(p) * 0.05)
-        for m in block.modules():
-            if isinstance(m, torch.nn.Linear):
-                m.to(torch.bfloat16)
-    block = block.to("mps").requires_grad_(False)
-    grid = (32, 32)  # 1024 patches > _TAIL_CHUNK (512)
-    gen = torch.Generator().manual_seed(8)
-    x = torch.randn(1024, 16, 16, generator=gen).to("mps", torch.bfloat16)
-    cond = torch.randn(1024, 64, generator=gen).to("mps", torch.float32)
-    rope = rope_2d(128, *grid).to("mps")
-
-    with torch.no_grad(), torch.autocast("mps", dtype=torch.bfloat16):
-        chunked = block(x.clone(), cond, rope, grid, inplace=True)
-        # Compare against eager unchunked by temporarily raising _TAIL_CHUNK
-        old_chunk = block._TAIL_CHUNK
-        block._TAIL_CHUNK = 10_000
-        try:
-            unchunked = block(x.clone(), cond, rope, grid, inplace=False)
-        finally:
-            block._TAIL_CHUNK = old_chunk
-    assert _bits(chunked).equal(_bits(unchunked))
-
-
-@requires_mps
-@pytest.mark.parametrize("batch", [1, 2])
-def test_final_block_image_only_queries_keep_turbo_bitwise(batch, monkeypatch):
+@pytest.mark.parametrize("adapter", ["lap_blocks2", "blocks2", "linear"])
+@pytest.mark.parametrize("k", [0, 1, 19, 299, 300])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
+def test_encode_text_pad_compaction_matches_uncompacted(adapter, k, device):
     from dataclasses import replace
+    from types import SimpleNamespace
 
-    import iris3b.nn.modulation as modulation
-
-    cfg = replace(RELEASED_TOPOLOGY, final_block_text="drop")
-    torch.manual_seed(5)
+    cfg = replace(RELEASED_TOPOLOGY, text_adapter=adapter, text_len=300)
+    torch.manual_seed(17)
     model = IrisDiT(cfg).eval()
     with torch.no_grad():
         for p in model.parameters():
             p.add_(torch.randn_like(p) * 0.05)
-        for m in model.modules():
-            if isinstance(m, torch.nn.Linear):
-                m.to(torch.bfloat16)
-    model = model.to("mps").requires_grad_(False)
-    x, t, states, mask = (v.to("mps") for v in _inputs(batch=batch))
+    model = model.to(device).requires_grad_(False)
+    gen = torch.Generator().manual_seed(23 + k)
+    if adapter == "lap_blocks2":
+        raw = torch.randn(1, 300, cfg.text_lap_num_layers, cfg.text_dim, generator=gen)
+        mask = torch.zeros(1, 300, dtype=torch.long)
+        mask[:, :k] = 1
+        states = raw * mask[:, :, None, None]
+    else:
+        raw = torch.randn(1, 300, cfg.text_dim, generator=gen)
+        mask = torch.zeros(1, 300, dtype=torch.long)
+        mask[:, :k] = 1
+        states = raw * mask[:, :, None]
 
-    def forward():
-        with torch.no_grad(), torch.autocast("mps", dtype=torch.bfloat16):
-            prepared = model.embed_text(states, mask)
-            return model(x, t, states, y_mask=mask, prepared_text=prepared, precompute_modulation=True).x
+    seen_lengths = []
+    handle = model.y_embedder.register_forward_hook(
+        lambda _m, inp, _out: seen_lengths.append(inp[0].shape[1])
+    )
+    try:
+        if adapter == "linear":
+            stub = SimpleNamespace(dit=model, cfg=cfg, device=torch.device(device), text_dtype=torch.float32)
+            actual = MetalIris.encode_text(stub, states, mask)
+            expected = model.embed_text(states.to(device), mask.to(device)).float()
+        else:
+            engine = MetalIris(model)
+            actual = engine.encode_text(states, mask)
+            expected = model.embed_text(states.to(device), mask.to(device)).float()
+    finally:
+        handle.remove()
 
-    fused = forward()
-    monkeypatch.setattr(modulation, "_fusable", lambda *args: False)
-    monkeypatch.setattr(modulation, "_elementwise", lambda *args: False)
-    eager = forward()
-    assert torch.isfinite(fused).all() and _bits(fused).equal(_bits(eager))
+    expected_len = k + 1 if 300 - k >= 2 else 300
+    assert seen_lengths == [expected_len, 300]
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
+def test_encode_text_pad_compaction_falls_back_on_nonzero_masked_states_and_handles_batches(device):
+    from dataclasses import replace
+
+    cfg = replace(RELEASED_TOPOLOGY, text_len=64)
+    torch.manual_seed(29)
+    model = IrisDiT(cfg).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+    model = model.to(device).requires_grad_(False)
+    engine = MetalIris(model)
+    gen = torch.Generator().manual_seed(31)
+
+    # Non-zero masked state must bypass compaction and evaluate all tokens.
+    states = torch.randn(1, 64, cfg.text_lap_num_layers, cfg.text_dim, generator=gen)
+    mask = torch.zeros(1, 64, dtype=torch.long)
+    mask[:, :10] = 1
+    masked_states = states * mask[:, :, None, None]
+    masked_states[:, 25] = 0.5  # non-zero pad token
+
+    seen = []
+    handle = model.y_embedder.register_forward_hook(lambda _m, inp, _out: seen.append(inp[0].shape[1]))
+    try:
+        actual = engine.encode_text(masked_states, mask)
+        expected = model.embed_text(masked_states.to(device), mask.to(device)).float()
+        assert seen == [64, 64]
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=1e-4, atol=1e-5)
+
+        # Batch of 2 with different prefix lengths (5 and 19) compacts to max_k + 1 = 20.
+        seen.clear()
+        b_states = torch.randn(2, 64, cfg.text_lap_num_layers, cfg.text_dim, generator=gen)
+        b_mask = torch.zeros(2, 64, dtype=torch.long)
+        b_mask[0, :5] = 1
+        b_mask[1, :19] = 1
+        b_states = b_states * b_mask[:, :, None, None]
+        actual_b = engine.encode_text(b_states, b_mask)
+        expected_b = model.embed_text(b_states.to(device), b_mask.to(device)).float()
+        assert seen == [20, 64]
+        torch.testing.assert_close(actual_b.cpu(), expected_b.cpu(), rtol=1e-4, atol=1e-5)
+    finally:
+        handle.remove()
 
 
 @requires_mps
@@ -838,7 +630,6 @@ def test_final_block_image_only_queries_keep_turbo_bitwise(batch, monkeypatch):
 @pytest.mark.parametrize("abs_pos_embed", [True, False])
 def test_pixel_embed_norm_matches_reference(channels, abs_pos_embed):
     from iris3b.nn.embeddings import PixelEmbedder
-    from iris_metal.kernels import pixel_embed_norm
 
     torch.manual_seed(3)
     embedder = PixelEmbedder(channels, 16, patch_size=4, abs_pos_embed=abs_pos_embed).eval()
@@ -847,11 +638,89 @@ def test_pixel_embed_norm_matches_reference(channels, abs_pos_embed):
     weight = (torch.rand(16, device="mps") + 0.5).contiguous()
     x = torch.randn(2, channels, 16, 20, device="mps")
     with torch.no_grad():
+        act_pixels, act_h = pixel_embed_norm(x, embedder, weight, 1e-6, torch.bfloat16)
+        assert not embedder._pos_cache  # separable 1D tables never allocate the 2D table
         ref_pixels = embedder(x.to(torch.bfloat16))
         ref_h = pixel_rms_norm(ref_pixels, weight, 1e-6)
-        act_pixels, act_h = pixel_embed_norm(x, embedder, weight, 1e-6, torch.bfloat16)
     torch.testing.assert_close(act_pixels.float(), ref_pixels.float(), rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(act_h.float(), ref_h.float(), rtol=1e-2, atol=1e-2)
+
+
+@requires_mps
+@pytest.mark.parametrize(("height", "width"), [(16, 16), (64, 64), (16, 24), (24, 16), (12, 28)])
+def test_pixel_embed_norm_separable_1d_pos_is_bitwise_2d(height, width):
+    from iris3b.nn.embeddings import PixelEmbedder
+
+    embedder = PixelEmbedder(3, 16, patch_size=4, abs_pos_embed=True).eval()
+    embedder.proj.to(torch.bfloat16)
+    embedder = embedder.to("mps")
+    pos_w = _pixel_pos_1d(width, "mps")
+    pos_h = _pixel_pos_1d(height, "mps")
+    reconstructed = torch.cat(
+        [pos_w[None, :, :].expand(height, -1, -1), pos_h[:, None, :].expand(-1, width, -1)], dim=-1
+    )
+    table_2d = embedder._pos(height, width, torch.device("mps"), torch.bfloat16)
+    assert _bits(reconstructed).equal(_bits(table_2d))
+
+    # Also verify pixel_embed_norm output matches exact BF16 proj + 2D table bit-for-bit.
+    torch.manual_seed(height + width)
+    x = torch.randn(1, 3, height, width, device="mps")
+    weight = (torch.rand(16, device="mps") + 0.5).contiguous()
+    with torch.no_grad():
+        act_pixels, act_h = pixel_embed_norm(x, embedder, weight, 1e-6, torch.bfloat16)
+        inp = x.to(torch.bfloat16).permute(0, 2, 3, 1).float()
+        w = embedder.proj.weight.float()
+        b = embedder.proj.bias.float()
+        # Same per-channel accumulation order as kernel: bias + sum_c inp[c] * w[oc, c]
+        proj = torch.empty((1, height, width, 16), device="mps", dtype=torch.bfloat16)
+        for oc in range(16):
+            s = torch.full((1, height, width), b[oc].item(), device="mps", dtype=torch.float32)
+            for c in range(3):
+                s = s + inp[..., c] * w[oc, c]
+            proj[..., oc] = s.to(torch.bfloat16)
+        expected = (proj.float() + table_2d.float()).to(torch.bfloat16)
+        hp, wp = height // 4, width // 4
+        expected = expected.reshape(1, hp, 4, wp, 4, 16).permute(0, 1, 3, 2, 4, 5).reshape(hp * wp, 16, 16)
+    assert _bits(act_pixels).equal(_bits(expected))
+    assert _bits(act_h).equal(_bits(pixel_rms_norm(expected, weight, 1e-6)))
+
+
+@requires_mps
+def test_pixel_mlp_reuses_out_buffer_in_place():
+    gen = torch.Generator().manual_seed(41)
+    bf16 = torch.bfloat16
+    pixels = torch.randn(4, 16, 16, generator=gen).to("mps", bf16)
+    branch = torch.randn(4, 16, 16, generator=gen).to("mps", bf16)
+    mods = (torch.randn(4, 16, 64, generator=gen) * 0.3).to("mps", bf16)
+    norm_w = (torch.rand(16, generator=gen) + 0.5).to("mps")
+    next_w = (torch.rand(16, generator=gen) + 0.5).to("mps")
+    fc1 = torch.nn.Linear(16, 64).to("mps", bf16)
+    fc2 = torch.nn.Linear(64, 16).to("mps", bf16)
+
+    p_alloc = pixels.clone()
+    h_alloc = pixel_mlp_(p_alloc, branch, mods, norm_w, fc1, fc2, next_w, 1e-6)
+    p_reuse = pixels.clone()
+    buf = torch.empty_like(pixels)
+    ptr = buf.data_ptr()
+    h_reuse = pixel_mlp_(p_reuse, branch, mods, norm_w, fc1, fc2, next_w, 1e-6, out=buf)
+    assert h_reuse is buf and h_reuse.data_ptr() == ptr
+    assert _bits(p_reuse).equal(_bits(p_alloc))
+    assert _bits(h_reuse).equal(_bits(h_alloc))
+    with pytest.raises(ValueError, match="distinct"):
+        pixel_mlp_(p_reuse, branch, mods, norm_w, fc1, fc2, next_w, 1e-6, out=p_reuse)
+    with pytest.raises(ValueError, match="distinct"):
+        pixel_mlp_(p_reuse, branch, mods, norm_w, fc1, fc2, next_w, 1e-6, out=branch)
+
+
+def test_add_mod_bias_preserves_zero_batch_stride():
+    core1 = torch.randn(1, 1, 24)
+    expanded = core1.expand(2, -1, -1)
+    bias = torch.randn(24)
+    out = _add_mod_bias(expanded, bias)
+    assert out.shape == (2, 1, 24) and out.stride(0) == 0
+    assert _bits(out).equal(_bits(expanded + bias))
+    dense = torch.randn(2, 1, 24)
+    assert _bits(_add_mod_bias(dense, bias)).equal(_bits(dense + bias))
 
 
 @requires_mps
