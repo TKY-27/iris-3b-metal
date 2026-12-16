@@ -235,7 +235,10 @@ final class FieldRenderer: NSObject, MTKViewDelegate {
         commands.commit()
         submitted = true
         // nothing moves without the pointer once the state has eased in
-        if !animated || now - lastInteraction > 3 {
+        let settled = abs(current.energy - target.energy) < 0.005
+            && (target.progress < 0 || abs(current.progress - target.progress) < 0.005)
+        if !animated || (settled && now - lastInteraction > 3) {
+            if settled { current.energy = target.energy }
             view.isPaused = true
             view.enableSetNeedsDisplay = true
         }

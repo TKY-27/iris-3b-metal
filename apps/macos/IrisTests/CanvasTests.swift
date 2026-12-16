@@ -42,10 +42,19 @@ final class CanvasTests: XCTestCase {
 
         // still (Reduce Motion, a background window or a running engine): one frame, then no more
         renderer.lastInteraction = CACurrentMediaTime()
+        renderer.target.energy = 1
         renderer.animated = false
         view.isPaused = false
         try draw()
         XCTAssertTrue(view.isPaused)
+
+        // after generation ends without pointer movement, keep easing until energy settles back to rest
+        renderer.lastInteraction = CACurrentMediaTime() - 5
+        renderer.target.energy = 0
+        renderer.animated = true
+        view.isPaused = false
+        try draw()
+        XCTAssertFalse(view.isPaused)
     }
 
     /// The canvas shader is compiled at runtime, so the build cannot catch a mistake in it.
