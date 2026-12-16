@@ -69,10 +69,20 @@ enum ImageFiles {
         return size
     }
 
+    /// Remembers the size of a result just written to `url` from the PNG in hand, so actions that
+    /// depend on it are right before the card has measured the file.
+    static func recordSize(of png: Data, for url: URL) {
+        guard let source = CGImageSourceCreateWithData(png as CFData, nil), let size = pixelSize(of: source) else { return }
+        measured.withLock { $0[url] = size }
+    }
+
     /// Pixel size as shown, after any EXIF rotation, without decoding the image.
     static func pixelSize(of url: URL) -> CGSize? {
+        CGImageSourceCreateWithURL(url as CFURL, nil).flatMap(pixelSize(of:))
+    }
+
+    private static func pixelSize(of source: CGImageSource) -> CGSize? {
         guard
-            let source = CGImageSourceCreateWithURL(url as CFURL, nil),
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
             let height = properties[kCGImagePropertyPixelHeight] as? Int

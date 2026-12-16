@@ -21,8 +21,6 @@ struct GalleryCard: View {
     let isFocused: Bool
     var quickActions = QuickActions()
     @State private var hovering = false
-    /// Where the pointer is over the image, for the specular highlight.
-    @State private var pointer: CGPoint?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -74,11 +72,8 @@ struct GalleryCard: View {
         Group {
             if entry.isDone {
                 StoredImage(url: library.imageURL(entry.id), maxPixels: 640, aspectRatio: entry.aspectRatio)
-                    .overlay { if lifted, !reduceTransparency { Specular(pointer: pointer) } }
+                    .modifier(SpecularHighlight(shown: lifted && !reduceTransparency))
                     .clipShape(shape)
-                    .onContinuousHover(coordinateSpace: .local) { phase in
-                        if case let .active(location) = phase { pointer = location } else { pointer = nil }
-                    }
                     .transition(.modifier(active: BlurReveal(radius: 14, opacity: 0), identity: BlurReveal(radius: 0, opacity: 1)))
             } else {
                 tile
@@ -193,6 +188,21 @@ private struct BlurReveal: ViewModifier {
 
 /// A soft light that follows the pointer across a lifted image, as if the print caught a lamp.
 /// Faint by design: it brightens dark areas a little and vanishes on bright ones.
+/// Tracks the pointer over the image in its own state, so moving the mouse redraws only the
+/// highlight and not the whole card.
+private struct SpecularHighlight: ViewModifier {
+    let shown: Bool
+    @State private var pointer: CGPoint?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay { if shown { Specular(pointer: pointer) } }
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                if case let .active(location) = phase { pointer = location } else { pointer = nil }
+            }
+    }
+}
+
 private struct Specular: View {
     let pointer: CGPoint?
 

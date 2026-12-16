@@ -5,6 +5,7 @@ import SwiftUI
 /// numbers one `>` away, then the seed and negative prompt.
 struct GenerationControls: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(\.dismiss) private var dismiss
     /// Inside the Settings panel rather than the composer's popover.
     var embedded = false
     @State private var showsExactSteps = false
@@ -61,7 +62,10 @@ struct GenerationControls: View {
             }
             HStack {
                 if !embedded {
-                    Button(String(localized: "All Settings…")) { workspace.openControls(.generation) }
+                    Button(String(localized: "All Settings…")) {
+                        dismiss()  // the popover, so it does not linger above the panel
+                        workspace.openControls(.generation)
+                    }
                         .help(String(localized: "Model, canvas, sampling and image processing in one place (⌘,)"))
                 }
                 Spacer()

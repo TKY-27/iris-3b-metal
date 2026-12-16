@@ -255,6 +255,7 @@ final class EngineSetupTests: XCTestCase {
         XCTAssertTrue(japanese.contains("sudoを使わないでください"))
         XCTAssertTrue(japanese.contains("curl -fsS http://127.0.0.1:8790/v1/health"))
         XCTAssertTrue(japanese.contains("未ダウンロードのモデル：turbo"))
+        XCTAssertTrue(japanese.contains("1. Python 3.11以降"))
         XCTAssertFalse(japanese.contains("Python パッケージ"), "no space between Japanese and Latin text")
     }
 

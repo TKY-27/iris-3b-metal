@@ -73,7 +73,7 @@ The Settings button at the bottom left of the window, or ⌘,, opens every setti
   `POST /v1/unload`. With older engines, Iris stops an engine it launched and starts it again
   with the next request; it leaves an engine started elsewhere running.
 - **Models & Library**: downloads, the model files in Finder, free disk space and the library.
-- **General**: appearance, the pointer-reactive canvas and updates.
+- **General**: appearance, the pointer-reactive background and updates.
 
 Esc, a click outside the panel or its close button dismisses it.
 

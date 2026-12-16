@@ -22,9 +22,12 @@ struct CanvasStudio: View {
         .map { Detent(w: $0.0, h: $0.1) }
 
     /// 1 MP is the training resolution; its button carries a star, read aloud as "recommended".
+    /// Keys of their own: sizes read differently from the quality presets in Japanese.
     static let megapixelPresets: [(value: Double, title: String)] = [
-        (0.5, String(localized: "Fast")), (1.0, String(localized: "Native")),
-        (1.5, String(localized: "High")), (2.0, String(localized: "Ultra")),
+        (0.5, String(localized: "resolution.fast", defaultValue: "Fast")),
+        (1.0, String(localized: "resolution.native", defaultValue: "Native")),
+        (1.5, String(localized: "resolution.high", defaultValue: "High")),
+        (2.0, String(localized: "resolution.ultra", defaultValue: "Ultra")),
     ]
     static let recommendedMegapixels = 1.0
     /// Iris-3B's sweet spot around its 1 MP training resolution.

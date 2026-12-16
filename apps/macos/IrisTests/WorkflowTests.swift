@@ -373,6 +373,44 @@ final class WorkflowTests: XCTestCase {
         XCTAssertEqual(ImageFiles.pixelSize(of: try rotatedJPEG()), CGSize(width: 10, height: 20))
     }
 
+    /// A processed result whose size is known offers Restore and Upscale, disabled with the
+    /// reason when the current options refuse it; depth maps and unmeasured results do not.
+    func testUpscaleIsOfferedWithTheReasonItIsRefused() throws {
+        let name = "IrisUpscaleOfferTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let root = FileManager.default.temporaryDirectory.appending(path: name)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let library = Library(store: LibraryStore(root: root))
+        let workspace = Workspace(defaults: defaults)
+        func actions(_ entry: Entry) -> EntryActions {
+            EntryActions(entry: entry, conversation: UUID(), library: library, generator: Generator(),
+                         engine: EngineController(defaults: defaults), workspace: workspace)
+        }
+        let upscaled = Entry(workflow: .upscale, inputName: "photo.png", outcome: .done(seconds: 1))
+        XCTAssertFalse(actions(upscaled).offersUpscale, "not measured yet")
+        let file = try png(width: 1024, height: 768)
+        defer { try? FileManager.default.removeItem(at: file) }
+        ImageFiles.recordSize(of: try Data(contentsOf: file), for: library.imageURL(upscaled.id))
+        XCTAssertEqual(ImageFiles.measuredSize(of: library.imageURL(upscaled.id)), CGSize(width: 1024, height: 768))
+
+        workspace.processing.upscaleBudget = false
+        XCTAssertTrue(actions(upscaled).offersUpscale)
+        XCTAssertFalse(actions(upscaled).canUpscale)
+        let refusal = Upscaling.refusal(for: CGSize(width: 1024, height: 768), budget: false)
+        XCTAssertNotNil(refusal)
+        XCTAssertEqual(actions(upscaled).upscaleRefusal, refusal)
+        workspace.processing.upscaleBudget = true
+        XCTAssertTrue(actions(upscaled).canUpscale)
+        XCTAssertNil(actions(upscaled).upscaleRefusal)
+
+        let depth = Entry(workflow: .depth, inputName: "photo.png", outcome: .done(seconds: 1))
+        ImageFiles.recordSize(of: try Data(contentsOf: file), for: library.imageURL(depth.id))
+        XCTAssertFalse(actions(depth).offersUpscale)
+    }
+
     /// Cancellation before decoding returns no image.
     func testCancelledThumbnailRequestReturnsNilBeforeDecode() async throws {
         let url = try landscapePNG()
@@ -585,6 +623,8 @@ final class WorkflowTests: XCTestCase {
         XCTAssertTrue(entry.isDone, "\(entry.outcome)")
         XCTAssertEqual(tiles.count, 1, "one tile count, reported while running")
         XCTAssertEqual(ImageFiles.pixelSize(of: library.imageURL(entry.id)), Upscaling.output(for: CGSize(width: 1024, height: 768)))
+        // recorded as it was saved, so a right-click at once can judge another upscale
+        XCTAssertEqual(ImageFiles.measuredSize(of: library.imageURL(entry.id)), Upscaling.output(for: CGSize(width: 1024, height: 768)))
         XCTAssertEqual(ImageFiles.pixelSize(of: library.inputURL(entry.id)), CGSize(width: 1024, height: 768))
         library.flush()
     }

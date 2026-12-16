@@ -13,6 +13,8 @@ struct IrisCanvas<Content: View>: View {
     var opaque = false
     /// Where the iris sits, in unit coordinates of the view.
     var center = UnitPoint.center
+    /// Holds the field still, e.g. under the Settings panel.
+    var paused = false
     @ViewBuilder var content: Content
 
     @State private var pointer = FieldPointer()
@@ -31,7 +33,7 @@ struct IrisCanvas<Content: View>: View {
                         dark: colorScheme == .dark || opaque, opaque: opaque,
                         center: SIMD2(Float(center.x), Float(center.y))
                     ),
-                    animated: animates && !reduceMotion && appearsActive && !generator.isBusy,
+                    animated: animates && !reduceMotion && appearsActive && !generator.isBusy && !paused,
                     pointer: pointer
                 )
                 .accessibilityHidden(true)

@@ -5,9 +5,9 @@ the app without a GPU or model downloads. CPU only; images are synthetic.
         [--missing turbo] [--download-seconds 1] [--engine-version 1.0.0] [--no-unload]
 
 It also serves the model hub (`GET /v1/models`, `POST /v1/models/download`) through
-`iris_metal.server`'s real handlers with stand-in downloads that only count bytes, and
-`POST /v1/unload` with `supports_unload` in the health answer, as engines from 1.0 do
-(`--no-unload` answers like an older engine). Depth and upscaling take the real
+`iris_metal.server`'s real handlers with stand-in downloads that only count bytes.
+`POST /v1/unload` and `supports_unload` come from the real server, as in engines from 1.0;
+`--no-unload` answers like an older engine without them. Depth and upscaling take the real
 `?max_side=` and `?budget=&color_fix=` queries.
 """
 
@@ -22,7 +22,7 @@ from PIL import Image, ImageFilter
 
 from iris_metal import server as server_module
 from iris_metal.cache import MODEL_SPECS
-from iris_metal.server import POST_LIMITS, Job, JobRunner, LocalServer, Models, make_handler
+from iris_metal.server import Job, JobRunner, LocalServer, Models, make_handler
 
 
 class FakePipeline:
@@ -115,35 +115,29 @@ class FakeModelStore:
             self.installed.add(mid)
 
 
-def with_unload(handler: type, runner: JobRunner) -> type:
-    """``handler`` plus ``POST /v1/unload``; a server that has its own unload keeps it."""
-    models = runner.models
+PRE_UNLOAD_HEALTH_KEYS = ("supports_unload", "idle_unload_seconds")
+
+
+def without_unload(handler: type) -> type:
+    """``handler`` answering like an engine before 1.0: no unload in the health answer, and
+    ``POST /v1/unload`` is an unknown endpoint."""
 
     class Handler(handler):
         def _send(self, status, payload, content_type="application/json"):
             if urlsplit(self.path).path == "/v1/health" and isinstance(payload, dict):
-                payload.setdefault("supports_unload", True)
+                payload = {key: value for key, value in payload.items() if key not in PRE_UNLOAD_HEALTH_KEYS}
             super()._send(status, payload, content_type)
 
         def _post(self, url):
-            if url.path != "/v1/unload" or "/v1/unload" in POST_LIMITS:
-                super()._post(url)
+            if url.path == "/v1/unload":
+                self._send(404, {"error": "unknown endpoint"})
                 return
-            with runner.lock:
-                busy = any(job.status in ("queued", "running") for job in runner.jobs.values())
-            if busy:
-                self._send(409, {"error": "a request is running"})
-                return
-            released = models.resident
-            models._task = None
-            if models.pipe is not None:
-                models.pipe.unload()
-            self._send(200, {"released": released})
+            super()._post(url)
 
     return Handler
 
 
-def main() -> None:
+def make_server(argv: list[str] | None = None) -> LocalServer:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--step-seconds", type=float, default=0.05)
@@ -156,7 +150,7 @@ def main() -> None:
     )
     parser.add_argument("--engine-version", help="the version the health answer reports")
     parser.add_argument("--no-unload", action="store_true", help="answer like an engine before 1.0")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.engine_version:
         server_module.__version__ = args.engine_version
     models = Models(
@@ -169,9 +163,13 @@ def main() -> None:
     server_module._download = store.download
     runner = JobRunner(models, 8)
     handler = make_handler(runner)
-    if not args.no_unload:
-        handler = with_unload(handler, runner)
-    server = LocalServer(("127.0.0.1", args.port), handler)
+    if args.no_unload:
+        handler = without_unload(handler)
+    return LocalServer(("127.0.0.1", args.port), handler)
+
+
+def main() -> None:
+    server = make_server()
     print(f"fake engine on http://127.0.0.1:{server.server_port}", flush=True)
     server.serve_forever()
 

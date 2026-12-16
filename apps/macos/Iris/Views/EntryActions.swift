@@ -29,12 +29,20 @@ struct EntryActions {
 
     var canRunAgain: Bool { entry.request != nil || hasInput }
 
-    /// Upscaling must be possible with the current options. A processed result's size is read off
-    /// the main thread first (`ImageFiles.measure`); until then the action is not offered.
-    var canUpscale: Bool {
-        guard entry.isDone, entry.workflow != .depth else { return false }
-        let size = entry.request.map { CGSize(width: $0.width, height: $0.height) } ?? ImageFiles.measuredSize(of: imageURL)
-        return size.map { Upscaling.refusal(for: $0, budget: workspace.processing.upscaleBudget) == nil } ?? false
+    /// A finished image to upscale, once its size is known: a processed result's is recorded when
+    /// it is saved or read off the main thread (`ImageFiles.measure`); until then it is not offered.
+    var offersUpscale: Bool { upscaleInputSize != nil }
+
+    /// Why the current options cannot upscale this image; nil when they can.
+    var upscaleRefusal: String? {
+        upscaleInputSize.flatMap { Upscaling.refusal(for: $0, budget: workspace.processing.upscaleBudget) }
+    }
+
+    var canUpscale: Bool { offersUpscale && upscaleRefusal == nil }
+
+    private var upscaleInputSize: CGSize? {
+        guard entry.isDone, entry.workflow != .depth else { return nil }
+        return entry.request.map { CGSize(width: $0.width, height: $0.height) } ?? ImageFiles.measuredSize(of: imageURL)
     }
 
     var canEstimateDepth: Bool { entry.isDone && entry.workflow != .depth }
@@ -125,10 +133,13 @@ struct EntryMenu: View {
             Button(String(localized: "Try Again")) { actions.runAgain(newSeed: false) }
                 .disabled(!actions.canRegenerate)
         }
-        if actions.canUpscale || actions.canEstimateDepth {
+        if actions.offersUpscale || actions.canEstimateDepth {
             Divider()
-            if actions.canUpscale {
-                Button(Workflow.upscale.title) { actions.process(.upscale) }.disabled(!actions.canStart)
+            if actions.offersUpscale {
+                // shown disabled with the reason, rather than missing without one
+                Button(Workflow.upscale.title) { actions.process(.upscale) }
+                    .disabled(!actions.canUpscale || !actions.canStart)
+                    .help(actions.upscaleRefusal ?? "")
             }
             if actions.canEstimateDepth {
                 Button(String(localized: "Estimate Depth")) { actions.process(.depth) }.disabled(!actions.canStart)

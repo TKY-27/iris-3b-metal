@@ -17,10 +17,20 @@ final class LocalizationTests: XCTestCase {
         let name = "旅の写真"
         XCTAssertEqual(
             String(localized: "Describe a new image for “\(name)”", bundle: japanese),
-            "「旅の写真」で生成したい画像を説明してください"
+            "「旅の写真」で生成したい画像の内容を入力"
         )
         let seed = 2147483647
         XCTAssertEqual(String(localized: "Seed \(String(seed))", bundle: japanese), "シード 2147483647")
+        // Japanese reorders the arguments
+        let (percent, step, steps) = (40, 8, 20)
+        XCTAssertEqual(
+            String(localized: "\(percent) percent, step \(step) of \(steps)", bundle: japanese),
+            "40パーセント、全20ステップ中8ステップ目"
+        )
+        // canvas sizes have words of their own; the quality preset keeps its own
+        XCTAssertEqual(String(localized: "resolution.high", defaultValue: "High", bundle: japanese), "高精細")
+        XCTAssertEqual(String(localized: "resolution.high", defaultValue: "High", bundle: try languageBundle("en")), "High")
+        XCTAssertEqual(String(localized: "High", bundle: japanese), "高品質")
     }
 
     func testNativeImageAndStepPlurals() throws {

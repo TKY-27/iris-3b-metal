@@ -131,12 +131,14 @@ struct ProcessingPage: View {
 struct EnginePage: View {
     @Environment(EngineController.self) private var engine
     @Environment(Generator.self) private var generator
+    @Environment(ModelManager.self) private var models
     @AppStorage(IdleMemoryRelease.key) private var idleRelease = IdleMemoryRelease.never
     @State private var path = ""
     @State private var port = 8765
     @State private var found: [URL] = []
     @State private var resolved: URL?
     @State private var releasing = false
+    @State private var releaseFailed = false
 
     var body: some View {
         Form {
@@ -158,14 +160,23 @@ struct EnginePage: View {
             }
             Section {
                 LabeledContent(String(localized: "GPU memory")) {
-                    Button(String(localized: "Release GPU Memory")) {
-                        releasing = true
-                        Task {
-                            await engine.releaseMemory()
-                            releasing = false
+                    HStack(spacing: 8) {
+                        if releaseFailed {
+                            Text(String(localized: "Not released. Try again when the engine is idle."))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .transition(.opacity)
                         }
+                        Button(String(localized: "Release GPU Memory")) {
+                            releasing = true
+                            releaseFailed = false
+                            Task {
+                                releaseFailed = await !engine.releaseMemory()
+                                releasing = false
+                            }
+                        }
+                        .disabled(!engine.canReleaseMemory || generator.isBusy || models.download != nil || releasing)
                     }
-                    .disabled(!engine.canReleaseMemory || generator.isBusy || releasing)
                 }
                 Picker(String(localized: "Release when idle"), selection: $idleRelease) {
                     ForEach(IdleMemoryRelease.allCases) { Text($0.title).tag($0) }
@@ -265,6 +276,7 @@ struct EnginePage: View {
         engine.executablePath = path
         // a port saved only when changed lets Iris pick a free one when the default is busy
         if port != engine.port { engine.port = port }
+        port = engine.port  // an out-of-range entry shows the clamped port that was saved
         Task { await engine.restart(launching: !path.isEmpty) }
     }
 
@@ -400,7 +412,7 @@ private struct ModelRow: View {
                     }
                     .buttonStyle(.borderless)
                     .help(url.absoluteString)
-                    .accessibilityLabel(String(localized: "Hugging Face ↗"))
+                    .accessibilityLabel(String(localized: "Open on Hugging Face"))
                 }
             }
         } label: {
@@ -437,7 +449,7 @@ struct GeneralPage: View {
                     ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                Toggle(String(localized: "Pointer-reactive canvas"), isOn: $animates)
+                Toggle(String(localized: "Pointer-reactive background"), isOn: $animates)
                     .disabled(reduceMotion)
             } footer: {
                 Text(reduceMotion

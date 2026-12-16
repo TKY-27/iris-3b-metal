@@ -82,6 +82,8 @@ struct EngineHousekeeping: View {
                 } catch {
                     return  // work started or the setting changed
                 }
+                // a request may have begun as the timer fired; never stop an engine it needs
+                guard !Task.isCancelled, holdsIdleModel else { return }
                 await engine.releaseMemory()
             }
     }

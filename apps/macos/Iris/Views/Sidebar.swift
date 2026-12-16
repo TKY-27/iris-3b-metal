@@ -90,6 +90,7 @@ private struct SidebarFooter: View {
             ControlsButton(placement: .sidebar)
             Spacer(minLength: 0)
             EngineStatus()
+                .lineLimit(1)  // one line even at the sidebar's narrowest
         }
         .padding(.leading, 20)
         .padding(.trailing, 14)

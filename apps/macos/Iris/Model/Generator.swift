@@ -203,6 +203,7 @@ final class Generator {
                 let png = try await client.image(of: id)
                 try checkCancellation()
                 try await library.write(png, for: entry.id)
+                ImageFiles.recordSize(of: png, for: library.imageURL(entry.id))
                 try checkCancellation()
                 return (.done(seconds: status.seconds ?? 0), status.metadata)
             case .cancelled:

@@ -7,6 +7,7 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(Library.self) private var library
     @Environment(Workspace.self) private var workspace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var previewURL: URL?
     @State private var composerHeight: CGFloat = 0
     @State private var columns = NavigationSplitViewVisibility.all
@@ -18,9 +19,8 @@ struct ContentView: View {
     private var composer: some View {
         Composer()
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 24)
-            // room for the floating Settings button beside the composer
-            .padding(.leading, sidebarCollapsed ? 40 : 0)
+            // symmetric room for the floating Settings button keeps the pill centered
+            .padding(.horizontal, sidebarCollapsed ? 64 : 24)
             .padding(.top, 8)
             .padding(.bottom, 16)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
@@ -36,7 +36,8 @@ struct ContentView: View {
         } detail: {
             ZStack(alignment: .bottom) {
                 if workspace.showsGallery {
-                    IrisCanvas {
+                    // held still under Settings, as during generation
+                    IrisCanvas(paused: workspace.showsControls) {
                         // the gallery scrolls on under the floating composer
                         GalleryView(items: items, query: workspace.searchText, bottomInset: composerHeight, preview: { previewURL = $0 })
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -57,10 +58,12 @@ struct ContentView: View {
                 if sidebarCollapsed {
                     ControlsButton(placement: .floating)
                         .padding(.leading, 16)
-                        .padding(.bottom, 20)
+                        // centered on the composer's bottom row: 16 + 10 + 32 / 2 - 34 / 2
+                        .padding(.bottom, 25)
                         .transition(.opacity)
                 }
             }
+            .animation(Theme.motion(Theme.spring, reduce: reduceMotion), value: sidebarCollapsed)
             // The column takes the height it is given. Its content's minimum height depends on its
             // width (wrapped notices), and reporting it sends the split view's layout into a loop
             // that AppKit ends by raising an exception.
@@ -120,6 +123,9 @@ struct ContentView: View {
         .onChange(of: library.projects.map(\.id)) { _, ids in
             if let project = workspace.project, !ids.contains(project) { workspace.selection = .allImages }
         }
+        // Settings is modal: the window behind it takes no clicks, keys or VoiceOver focus
+        .disabled(workspace.showsControls)
+        .accessibilityHidden(workspace.showsControls)
         .overlay { ControlsOverlay() }
         .background { EngineHousekeeping() }
         // the View menu's Show Details names the current state and asks for a toggle

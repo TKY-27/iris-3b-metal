@@ -12,6 +12,7 @@ struct ControlsOverlay: View {
             if workspace.showsControls {
                 // a light scrim: the panel is in charge, and a click outside closes it
                 Color.black.opacity(0.12)
+                    .ignoresSafeArea()  // no seam under the toolbar
                     .contentShape(Rectangle())
                     .onTapGesture { workspace.showsControls = false }
                     .accessibilityHidden(true)
@@ -23,11 +24,16 @@ struct ControlsOverlay: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         .animation(Theme.motion(Theme.spring, reduce: reduceMotion) ?? .easeOut(duration: 0.15), value: workspace.showsControls)
+        .onChange(of: workspace.showsControls) { _, shows in
+            // back to the prompt once the window behind is enabled again
+            if !shows { Task { workspace.focusPrompt() } }
+        }
     }
 }
 
 private struct ControlsPanel: View {
     @Environment(Workspace.self) private var workspace
+    @FocusState private var sectionsFocused: Bool
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -41,6 +47,7 @@ private struct ControlsPanel: View {
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
             .frame(width: 196)
+            .focused($sectionsFocused)
             .accessibilityLabel(String(localized: "Settings sections"))
             Divider()
             VStack(spacing: 0) {
@@ -77,6 +84,8 @@ private struct ControlsPanel: View {
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityLabel(String(localized: "Settings"))
+        // keys go to the panel, not to the prompt or gallery behind it
+        .onAppear { sectionsFocused = true }
     }
 
     @ViewBuilder private var page: some View {
@@ -99,6 +108,7 @@ struct ControlsButton: View {
     @Environment(Workspace.self) private var workspace
     @Environment(EngineController.self) private var engine
     let placement: Placement
+    @State private var hovering = false
 
     var body: some View {
         switch placement {
@@ -119,10 +129,13 @@ struct ControlsButton: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.primary.opacity(hovering ? 0.05 : 0)))
                     .contentShape(Circle())
             }
             .buttonStyle(PressScaleStyle())
             .floatingSurface(radius: 17)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
             .overlay(alignment: .topTrailing) {
                 if needsAttention { StatusDot(ok: false).offset(x: 1, y: -1) }
             }
