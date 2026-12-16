@@ -87,7 +87,7 @@ class MetalDepth(DepthPredictor):
         with torch.device("meta"):
             model = IrisDepth(cfg.model)
         load_weights(model, export / "model.safetensors", self.device)
-        engine = MetalIris(model.pixel, attention_dtype=attention_dtype)
+        engine = MetalIris(model.pixel, attention_dtype=attention_dtype, release_folded=True)
         text = engine.encode_text(prompt["embeddings"], prompt["mask"])
         time = float(cfg.flow.num_train_timesteps)
         reducer = model.depth_reducer
@@ -121,7 +121,7 @@ class MetalRestorer(Restorer):
         with torch.device("meta"):
             model = IrisDiT(cfg.model)
         load_weights(model, export / "model.safetensors", self.device)
-        self.engine = MetalIris(model, attention_dtype=attention_dtype)
+        self.engine = MetalIris(model, attention_dtype=attention_dtype, release_folded=True)
         self.text = self.engine.encode_text(prompt["embeddings"], prompt["mask"])
         self.patch = cfg.model.patch_size
         self.tile = settings["tile"]
