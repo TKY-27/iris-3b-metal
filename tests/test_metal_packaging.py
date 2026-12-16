@@ -14,11 +14,18 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "apps/macos/package_release.sh"
 
 
-def test_release_version_matches_engine_and_latest_changelog_entry():
+def test_release_version_matches_engine_macos_app_and_latest_changelog_entry():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert project["version"] == iris_metal.__version__ == "1.0.0"
+    version = project["version"]
+    assert version == iris_metal.__version__ == "1.0.0"
     latest = re.search(r"^## \[([^\]]+)\]", (ROOT / "CHANGELOG.md").read_text(), re.MULTILINE)
-    assert latest and latest[1] == project["version"]
+    assert latest and latest[1] == version
+    project_yml = (ROOT / "apps/macos/project.yml").read_text()
+    yml_versions = re.findall(r'^\s*MARKETING_VERSION:\s*"?([^"\s]+)"?\s*$', project_yml, re.MULTILINE)
+    assert yml_versions == [version]
+    pbxproj = (ROOT / "apps/macos/Iris.xcodeproj/project.pbxproj").read_text()
+    pbx_versions = re.findall(r"^\s*MARKETING_VERSION\s*=\s*([^;\s]+)\s*;$", pbxproj, re.MULTILINE)
+    assert pbx_versions == [version, version]
 
 
 @pytest.mark.parametrize("python", ["3.11", "3.14"])
@@ -51,7 +58,7 @@ def test_macos_pins_satisfy_engine_dependencies(python):
 def package(tmp_path, mode, **overrides):
     env = {key: value for key, value in os.environ.items() if not key.startswith("IRIS_")}
     env.update(
-        IRIS_RELEASE_VERSION="0.6.0",
+        IRIS_RELEASE_VERSION="1.0.0",
         IRIS_RELEASE_BUILD="1",
         IRIS_RELEASE_OUTPUT=str(tmp_path / "new release"),
         **overrides,
