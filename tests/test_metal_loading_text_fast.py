@@ -411,10 +411,15 @@ def test_optional_fused_qwen_kernels_auto_wire_and_preserve_captured_states(
         h.add_(branch)
         return fake_rms_norm(h, weight, eps)
 
-    def fake_qk_norm_rope_(x, weight, cos, sin, eps):
+    def fake_qk_norm_rope_(q, k, qw, kw, cos, sin, eps):
         counts["qk"] += 1
-        out = fake_rms_norm(x, weight, eps).transpose(1, 2)
-        return out * cos + text_module._swap_halves(out) * sin
+        qn = fake_rms_norm(q, qw, eps)
+        kn = fake_rms_norm(k, kw, eps)
+        c = cos[None, :, None, :]
+        s = sin[None, :, None, :]
+        q.copy_(qn * c + text_module._swap_halves(qn) * s)
+        k.copy_(kn * c + text_module._swap_halves(kn) * s)
+        return q, k
 
     monkeypatch.setattr(kernels_module, "qwen_rms_norm", fake_rms_norm, raising=False)
     monkeypatch.setattr(kernels_module, "qwen_residual_rms_norm_", fake_res_rms_norm_, raising=False)

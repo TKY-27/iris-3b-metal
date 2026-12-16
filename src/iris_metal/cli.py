@@ -234,7 +234,7 @@ def serve_main(argv: list[str]) -> None:
     parser.add_argument(
         "--parent-pid",
         type=int_range(1, 2**31),
-        default=os.getenv("IRIS_PARENT_PID"),
+        default=os.getenv("IRIS_PARENT_PID") or None,
         help="shut down when this process exits (default: IRIS_PARENT_PID)",
     )
     parser.add_argument("--host", default="127.0.0.1", help="default: localhost only")

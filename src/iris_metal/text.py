@@ -153,19 +153,29 @@ def _swap_halves(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((second, first), dim=-1)
 
 
-def _qk_norm_rope(
-    x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, eps: float
-) -> torch.Tensor:
+def _qk_norm_rope_pair(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
     fn = getattr(_kernels, "qwen_qk_norm_rope_", None)
     if (
         fn is not None
-        and x.device.type == "mps"
-        and x.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
+        and q.device.type == "mps"
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and qw.dtype == torch.bfloat16
+        and kw.dtype == torch.bfloat16
     ):
-        return fn(x, weight, cos, sin, eps)
-    x = rms_norm(x, weight, eps).transpose(1, 2)
-    return x * cos + _swap_halves(x) * sin
+        q, k = fn(q, k, qw, kw, cos, sin, eps)
+        return q.transpose(1, 2), k.transpose(1, 2)
+    q = rms_norm(q, qw, eps).transpose(1, 2)
+    k = rms_norm(k, kw, eps).transpose(1, 2)
+    return q * cos + _swap_halves(q) * sin, k * cos + _swap_halves(k) * sin
 
 
 _PARTS = {
@@ -381,15 +391,10 @@ class StreamingQwen3VLEncoder:
     def _layer(self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, w: dict, prefix, mask):
         batch, length, _ = h.shape
         x = rms_norm(h, w["input_layernorm"], self.eps)
-        q = _qk_norm_rope(
+        q, k = _qk_norm_rope_pair(
             F.linear(x, w["q_proj"]).view(batch, length, self.heads, self.head_dim),
-            w["q_norm"],
-            cos,
-            sin,
-            self.eps,
-        )
-        k = _qk_norm_rope(
             F.linear(x, w["k_proj"]).view(batch, length, self.kv_heads, self.head_dim),
+            w["q_norm"],
             w["k_norm"],
             cos,
             sin,

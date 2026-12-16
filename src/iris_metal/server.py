@@ -875,7 +875,7 @@ def serve(
     idle_unload: float = 0,
     parent_pid: int | None = None,
 ) -> None:
-    if parent_pid is None and "IRIS_PARENT_PID" in os.environ:
+    if parent_pid is None and os.environ.get("IRIS_PARENT_PID"):
         parent_pid = int(os.environ["IRIS_PARENT_PID"])
     if parent_pid is not None and not 0 < parent_pid < 2**31:
         raise ValueError("parent PID must be a positive process ID")

@@ -57,8 +57,12 @@ from iris_metal.kernels import (
     pixel_mlp_,
     pixel_mlp_final,
     qk_norm_rope_nhd,
+    qk_norm_rope_pair,
     rms_norm_modulate,
-    silu_mul_,
+    swiglu_up_nax,
+)
+from iris_metal.kernels import (
+    flash_attn_gqa_gated as _default_flash_attn,
 )
 
 
@@ -82,7 +86,13 @@ def _linear_into(x: torch.Tensor, layer: nn.Linear, dst: torch.Tensor) -> None:
 
 def swiglu(x: torch.Tensor, mlp: nn.Module) -> torch.Tensor:
     """Consume the modulated input. Both projections finish reading it before w2."""
-    hidden = silu_mul_(linear(x, mlp.w1), linear(x, mlp.w3))
+    hidden = swiglu_up_nax(
+        x.to(mlp.w1.weight.dtype),
+        mlp.w1.weight,
+        mlp.w3.weight,
+        b1=mlp.w1.bias,
+        b3=mlp.w3.bias,
+    )
     _linear_into(hidden, mlp.w2, x)
     return x
 
@@ -701,14 +711,22 @@ class MetalIris:
 
         gate_y_logits = linear(hy, block.attn_gate_y)
         flash = getattr(kernels, "flash_attn_gqa_gated", None)
-        out = flash(q, k, v, torch.cat((gate_y_logits, gate_x_logits), dim=1)) if flash is not None else None
-        if out is None:
-            out = self._sdpa(q, k, v)
-            out_x = self._gate_and_merge(out, gate_x_logits, token_offset=n_text)
-            out_y = self._gate_and_merge(out, gate_y_logits)
+        if flash is _default_flash_attn:
+            out_y, out_x = flash(q, k, v, gate_y=gate_y_logits, gate_x=gate_x_logits)
         else:
-            out_y, out_x = out[:, :n_text].contiguous(), out[:, n_text:].contiguous()
-        del out, q, k, v, gate_x_logits, gate_y_logits
+            out = (
+                flash(q, k, v, torch.cat((gate_y_logits, gate_x_logits), dim=1))
+                if flash is not None
+                else None
+            )
+            if out is None:
+                out = self._sdpa(q, k, v)
+                out_x = self._gate_and_merge(out, gate_x_logits, token_offset=n_text)
+                out_y = self._gate_and_merge(out, gate_y_logits)
+            else:
+                out_y, out_x = out[:, :n_text].contiguous(), out[:, n_text:].contiguous()
+            del out
+        del q, k, v, gate_x_logits, gate_y_logits
         hx2 = self._residual_norm_modulate(
             x,
             xg1,
@@ -834,9 +852,25 @@ class MetalIris:
         attn = block.attn
         qkv = linear(linear(h_grid, block.compress), attn.qkv)
         width = attn.num_heads * HEAD_DIM
-        q = self._heads_nhd(qkv, attn.q_norm, rope, attn.num_heads)
-        k = self._heads_nhd(qkv, attn.k_norm, rope, attn.num_heads, col_offset=width)
-        sdpa_out = self._sdpa(q, k, qkv[..., 2 * width :])
-        del qkv, q, k
+        q, k = qk_norm_rope_pair(
+            qkv,
+            attn.q_norm.weight,
+            attn.k_norm.weight,
+            rope.cis,
+            attn.q_norm.eps,
+            attn.k_norm.eps,
+            attn.num_heads,
+            attn.num_heads,
+            k_col_offset=width,
+            out_dtype=self.attention_dtype,
+        )
+        flash = getattr(kernels, "flash_attn_gqa_gated", None)
+        if flash is _default_flash_attn:
+            merged = flash(q, k, qkv[..., 2 * width :], out_dtype=self.pixel_dtype)
+            del qkv, q, k
+        else:
+            sdpa_out = self._sdpa(q, k, qkv[..., 2 * width :])
+            del qkv, q, k
+            merged = self._merge_heads(sdpa_out, self.pixel_dtype)
         w_fused, b_fused = self._pit_out[block_idx]
-        return F.linear(self._merge_heads(sdpa_out, self.pixel_dtype), w_fused, b_fused).reshape_as(h)
+        return F.linear(merged, w_fused, b_fused).reshape_as(h)
