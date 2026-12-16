@@ -2,8 +2,10 @@
 
 import argparse
 import functools
+import json
 import math
 import os
+import platform
 import re
 import sys
 import time
@@ -14,11 +16,10 @@ from typing import BinaryIO
 
 from PIL import Image
 
+from iris_metal import __version__
+from iris_metal.cache import REPO_ID, REVISION, complete_export, download_patterns
 from iris_metal.turbo import TURBO_REVISION, checkpoint_revision, png_info
 
-REPO_ID = "speridlabs/iris-3b"
-# the checkpoint revision this engine was validated against
-REVISION = "7445443349bc9abe3c96f01ff793e2098ca012b3"
 MAX_SEED = 2**63  # the CPU generator's seed range
 
 
@@ -43,10 +44,7 @@ def resolve_checkpoint(name: str, revision: str | None, model: str = "original")
         # Reuse a complete official local-dir download before creating another
         # multi-GB Hub-cache copy. Its recorded immutable revision must match.
         local = Path(__file__).resolve().parents[2] / "iris-3b/turbo"
-        required = ("config.yaml", "distill.yaml", "model.safetensors")
-        if checkpoint_revision(local) == revision and all(
-            (local / filename).is_file() and (local / filename).stat().st_size for filename in required
-        ):
+        if checkpoint_revision(local) == revision and complete_export(local, "turbo"):
             return local
     from huggingface_hub import snapshot_download
 
@@ -59,11 +57,7 @@ def resolve_checkpoint(name: str, revision: str | None, model: str = "original")
         return cached
 
     # the repo also hosts the depth and upscaler fine-tunes (12 GB each)
-    patterns = (
-        ["turbo/config.yaml", "turbo/distill.yaml", "turbo/model.safetensors"]
-        if model == "turbo"
-        else ["config.yaml", "model.safetensors"]
-    )
+    patterns = download_patterns(model)
     root = Path(snapshot_download(name, revision=revision, allow_patterns=patterns))
     return root / "turbo" if model == "turbo" else root
 
@@ -126,6 +120,16 @@ class _OutputNames:
             n += 1
         self.next_index[base] = n + 1
         return path
+
+
+def first_free(name: Callable[[int], Path], taken: set[str], extensions: tuple[str, ...] = ()) -> Path:
+    """Reserve a free path and its sidecars in a caller's case-folded path set."""
+    parent = name(1).parent
+    names = _OutputNames(parent)
+    names.taken.update(Path(path).name for path in taken if str(Path(path).parent) == str(parent).casefold())
+    path = names.first_free(name, extensions)
+    taken.update(str(p).casefold() for p in [path, *(path.with_suffix(ext) for ext in extensions)])
+    return path
 
 
 def numbered(output: Path) -> Callable[[int], Path]:
@@ -253,7 +257,23 @@ def serve_main(argv: list[str]) -> None:
             raise ValueError(f"checkpoint is {pipe.model}; requested {model}")
         return pipe
 
-    serve(Models(None, tasks, load_generation, defaults=defaults), args.host, args.port, args.queue)
+    sources = {
+        key: getattr(args, key)
+        for key in (
+            "checkpoint",
+            "turbo_checkpoint",
+            "weights",
+            "revision",
+            "turbo_revision",
+            "weights_revision",
+        )
+    }
+    serve(
+        Models(None, tasks, load_generation, defaults=defaults, sources=sources),
+        args.host,
+        args.port,
+        args.queue,
+    )
 
 
 def task_main(task: str, argv: list[str]) -> None:
@@ -321,8 +341,41 @@ def task_main(task: str, argv: list[str]) -> None:
         print(f"{path} -> {target} ({time.perf_counter() - start:.1f}s)", file=sys.stderr)
 
 
+def doctor_main(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="iris-metal doctor", description="Check the runtime and local model cache offline."
+    )
+    parser.add_argument("--json", action="store_true", help="write a machine-readable report")
+    args = parser.parse_args(argv)
+    import torch
+
+    from iris_metal.cache import inspect_models
+
+    report = dict(
+        python_version=platform.python_version(),
+        engine_version=__version__,
+        mps_available=torch.backends.mps.is_available(),
+        **inspect_models(),
+    )
+    if args.json:
+        print(json.dumps(report))
+        return
+    print(
+        f"Iris Metal {__version__} • Python {report['python_version']} • MPS {'available' if report['mps_available'] else 'unavailable'}"
+    )
+    print(f"Hub cache: {report['cache_dir']} ({report['free_bytes'] / 1e9:.1f} GB free)")
+    for model in report["models"]:
+        status = "ready" if model["ready"] else model["state"]
+        if status == "installed":
+            status += " (needs " + ", ".join(model["requires"]) + ")"
+        print(f"{model['title']}: {status}")
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["doctor"]:
+        doctor_main(argv[1:])
+        return
     if argv[:1] == ["serve"]:
         serve_main(argv[1:])
         return
@@ -332,7 +385,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="iris-metal",
         description=__doc__,
-        epilog="Other commands: iris-metal depth, iris-metal upscale, iris-metal serve (each has --help). "
+        epilog="Other commands: iris-metal doctor, iris-metal depth, iris-metal upscale, iris-metal serve (each has --help). "
         "To generate one of those words as a prompt, put -- before it.",
     )
     parser.add_argument("prompts", nargs="+", metavar="PROMPT")

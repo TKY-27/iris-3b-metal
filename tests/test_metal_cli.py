@@ -10,7 +10,7 @@ from PIL import Image
 from iris_metal import cli
 
 
-@pytest.mark.parametrize("command", [[], ["serve"], ["depth"], ["upscale"]])
+@pytest.mark.parametrize("command", [[], ["serve"], ["depth"], ["upscale"], ["doctor"]])
 def test_help_runs_without_loading_the_inference_runtime(command):
     code = """
 import importlib.abc
@@ -188,3 +188,35 @@ def test_int_range():
             cli.int_range(1)(text)
     with pytest.raises(argparse.ArgumentTypeError):
         cli.int_range(0, 10)("10")
+
+
+def test_first_free_reserves_full_paths_and_sidecars(tmp_path):
+    taken = {str(tmp_path / "result.npy").casefold()}
+    name = cli.numbered(tmp_path / "RESULT.png")
+    assert cli.first_free(name, taken, (".npy",)) == tmp_path / "RESULT-2.png"
+    assert str(tmp_path / "result-2.npy").casefold() in taken
+    assert cli.first_free(name, taken, (".npy",)) == tmp_path / "RESULT-3.png"
+
+
+def test_doctor_reports_runtime_and_readiness_offline(monkeypatch, capsys):
+    import json
+    import platform
+
+    from iris_metal import __version__, cache
+
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    report = {
+        "free_bytes": 1234567890,
+        "cache_dir": "/offline",
+        "models": [
+            {"title": "Turbo", "id": "turbo", "ready": False, "state": "installed", "requires": ["qwen3_vl"]}
+        ],
+    }
+    monkeypatch.setattr(cache, "inspect_models", lambda: report)
+    cli.main(["doctor", "--json"])
+    assert json.loads(capsys.readouterr().out) == dict(
+        report, python_version=platform.python_version(), engine_version=__version__, mps_available=False
+    )
+    cli.main(["doctor"])
+    text = capsys.readouterr().out
+    assert "MPS unavailable" in text and "/offline" in text and "needs qwen3_vl" in text

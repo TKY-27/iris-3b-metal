@@ -17,28 +17,25 @@ RMSNorm statistics, BF16 linears, residuals and rotary products.
 
 import json
 import logging
-import mmap
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from typing import BinaryIO, NamedTuple
 
 import torch
 import torch.nn.functional as F
 from huggingface_hub import snapshot_download
-from safetensors import safe_open
 
 from iris3b.config import TextEncoderConfig
 from iris3b.text.base import TextEncoding
 from iris3b.text.qwen3_vl import _PROMPT_PREFIX, _PROMPT_SUFFIX
-from iris_metal.cache import cached_snapshot
+from iris_metal.cache import QWEN_FILES, QWEN_REPO, QWEN_REVISION, cached_snapshot
 from iris_metal.kernels import silu_mul_
+from iris_metal.loading import TensorInfo, _rdadvise, read_header, read_into
 
 logger = logging.getLogger(__name__)
 
-_FILES = ["config.json", "tokenizer*", "vocab.json", "merges.txt", "model*.safetensors*"]
-# the Qwen3-VL-4B-Instruct snapshot the engine was validated against
-VALIDATED_REVISIONS = {"Qwen/Qwen3-VL-4B-Instruct": "ebb281ec70b05090aa6165b016eac8ec08e71b17"}
+VALIDATED_REVISIONS = {QWEN_REPO: QWEN_REVISION}
 _PREFIX = "model.language_model."
 
 
@@ -50,6 +47,54 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
 def _swap_halves(x: torch.Tensor) -> torch.Tensor:
     first, second = x.chunk(2, dim=-1)
     return torch.cat((second, first), dim=-1)
+
+
+_PARTS = {
+    "input_layernorm": "input_layernorm",
+    "post_attention_layernorm": "post_attention_layernorm",
+    **{p: f"self_attn.{p}" for p in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")},
+    **{p: f"mlp.{p}" for p in ("gate_proj", "up_proj", "down_proj")},
+}
+
+
+class _Span(NamedTuple):
+    path: Path
+    offset: int
+    dtype: torch.dtype
+    start: int
+    end: int
+
+
+class _Layer(NamedTuple):
+    spans: list[_Span]
+    views: dict[str, tuple[int, TensorInfo]]
+    size: int
+
+
+def _plan_layer(index, paths, headers) -> _Layer:
+    parts = []
+    for key, part in _PARTS.items():
+        name = f"{_PREFIX}layers.{index}.{part}.weight"
+        path = paths[name]
+        parts.append((path, headers[path][name], key))
+    spans = []
+    views = {}
+    size = 0
+    for path, info, key in sorted(parts, key=lambda item: (item[0], item[1].offset)):
+        views[key] = (size, info)
+        end = size + info.numel
+        prev = spans[-1] if spans else None
+        if (
+            prev
+            and path == prev.path
+            and info.dtype == prev.dtype
+            and info.offset == prev.offset + (size - prev.start) * prev.dtype.itemsize
+        ):
+            spans[-1] = prev._replace(end=end)
+        else:
+            spans.append(_Span(path, info.offset, info.dtype, size, end))
+        size = end
+    return _Layer(spans, views, size)
 
 
 class StreamingQwen3VLEncoder:
@@ -67,7 +112,7 @@ class StreamingQwen3VLEncoder:
             revision = VALIDATED_REVISIONS.get(cfg.pretrained)
             root = cached_snapshot(cfg.pretrained, revision, language=True)
             if root is None:
-                root = Path(snapshot_download(cfg.pretrained, revision=revision, allow_patterns=_FILES))
+                root = Path(snapshot_download(cfg.pretrained, revision=revision, allow_patterns=QWEN_FILES))
         config = json.loads((root / "config.json").read_text())["text_config"]
         if config["hidden_size"] != cfg.dim:
             raise ValueError(f"text encoder width {config['hidden_size']} != text_encoder.dim {cfg.dim}")
@@ -98,10 +143,18 @@ class StreamingQwen3VLEncoder:
             )
         ):
             raise ValueError("text encoder index must name flat shard files within its snapshot")
-        self._weight_map = {key: root / shard for key, shard in weight_map.items()}
-        self._readers: dict[Path, safe_open] = {}
-        self._sources: dict[int, list[torch.Tensor]] = {}
-        self._buffers: dict[int, dict[str, torch.Tensor]] = {}
+        paths = {key: root / shard for key, shard in weight_map.items() if key.startswith(_PREFIX)}
+        headers = {}
+        for path in set(paths.values()):
+            with path.open("rb") as file:
+                headers[path] = read_header(file)
+        name = _PREFIX + "embed_tokens.weight"
+        self._embedding = paths[name], headers[paths[name]][name]
+        self._layers = [_plan_layer(index, paths, headers) for index in range(self.hidden_layers[-1])]
+        self._readers: dict[Path, BinaryIO] = {}
+        self._sources: list[torch.Tensor] = []
+        self._buffers: list[torch.Tensor] = []
+        self._prefix_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         self.tokenizer = AutoTokenizer.from_pretrained(root)
         self._prefix = self.tokenizer.encode(_PROMPT_PREFIX, add_special_tokens=False)
@@ -110,34 +163,36 @@ class StreamingQwen3VLEncoder:
         if self.caption_budget < 1:
             raise ValueError(f"text_encoder.max_length={cfg.max_length} leaves no room for a caption")
 
-    def _reader(self, name: str) -> safe_open:
-        path = self._weight_map[_PREFIX + name]
-        if path not in self._readers:
-            self._readers[path] = safe_open(str(path), framework="pt", device="cpu")
-        return self._readers[path]
+    def _advise(self, index: int) -> None:
+        if index < len(self._layers):
+            for span in self._layers[index].spans:
+                _rdadvise(
+                    self._readers[span.path].fileno(),
+                    span.offset,
+                    (span.end - span.start) * span.dtype.itemsize,
+                )
 
-    def _read_layer(self, index: int, names: dict[str, str], stop: Event) -> dict[str, torch.Tensor]:
-        sources = {}
-        for key, part in names.items():
-            if stop.is_set():
-                break
-            name = f"layers.{index}.{part}.weight"
-            source = self._reader(name).get_tensor(_PREFIX + name)
-            if self.device.type == "mps" and source.nbytes >= mmap.PAGESIZE:
-                # get_tensor can return a lazy mmap view. Fault in one byte per
-                # page on the worker before the main thread starts the copy.
-                source.view(torch.uint8).view(-1)[:: mmap.PAGESIZE].clone()
-            sources[key] = source
-        return sources
+    @torch.inference_mode()
+    def _read_layer(self, index: int) -> None:
+        host = self._sources[index % len(self._sources)]
+        for span in self._layers[index].spans:
+            dest = host[span.start : span.end]
+            # The official BF16 shards read directly into the upload slot.
+            source = dest if span.dtype == self.dtype else torch.empty_like(dest, dtype=span.dtype)
+            read_into(self._readers[span.path].fileno(), span.offset, source)
+            if source is not dest:
+                dest.copy_(source)
 
-    def _upload(self, slot: int, sources: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        self._sources[slot] = list(sources.values())
-        buffers = self._buffers.setdefault(slot, {})
-        for key, source in sources.items():
-            if key not in buffers or buffers[key].shape != source.shape:
-                buffers[key] = torch.empty(source.shape, device=self.device, dtype=self.dtype)
-            buffers[key].copy_(source, non_blocking=True)
-        return buffers
+    def _weights(self, index: int) -> dict[str, torch.Tensor]:
+        layer = self._layers[index]
+        slot = index % len(self._sources)
+        data = self._sources[slot][: layer.size]
+        if self._buffers:
+            data = self._buffers[slot][: layer.size].copy_(data, non_blocking=True)
+        return {
+            key: data[start : start + info.numel].view(info.shape)
+            for key, (start, info) in layer.views.items()
+        }
 
     def _token_ids(self, texts: list[str]) -> list[list[int]]:
         captions = self.tokenizer(texts, add_special_tokens=False)["input_ids"]
@@ -152,13 +207,19 @@ class StreamingQwen3VLEncoder:
 
     def _embed(self, ids: list[int]) -> torch.Tensor:
         """Reads only the embedding rows in use, not the 0.8 GB table."""
-        name = "embed_tokens.weight"
-        table = self._reader(name).get_slice(_PREFIX + name)
-        rows = {i: table[i : i + 1] for i in dict.fromkeys(ids)}
-        return torch.cat([rows[i] for i in ids]).to(self.device, self.dtype)[None]
+        path, info = self._embedding
+        vocab, width = info.shape
+        rows = {}
+        for token in dict.fromkeys(ids):
+            if not 0 <= token < vocab:
+                raise ValueError("token outside embedding vocabulary")
+            row = torch.empty(width, dtype=info.dtype, device="cpu")
+            read_into(self._readers[path].fileno(), info.offset + token * row.nbytes, row)
+            rows[token] = row
+        return torch.stack([rows[i] for i in ids]).to(self.device, self.dtype)[None]
 
-    def _rope(self, length: int) -> tuple[torch.Tensor, torch.Tensor]:
-        angles = torch.arange(length).float()[:, None] * self.inv_freq
+    def _rope(self, length: int, start: int) -> tuple[torch.Tensor, torch.Tensor]:
+        angles = torch.arange(start, start + length).float()[:, None] * self.inv_freq
         angles = torch.cat((angles, angles), dim=-1)
         # Fold rotate_half's sign into the shared sine table once. Keep
         # both rotary products separate so each still rounds to BF16.
@@ -166,7 +227,7 @@ class StreamingQwen3VLEncoder:
         sin[:, : self.head_dim // 2].neg_()
         return angles.cos().to(self.device, self.dtype), sin.to(self.device, self.dtype)
 
-    def _layer(self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, w: dict) -> torch.Tensor:
+    def _layer(self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, w: dict, prefix, mask):
         batch, length, _ = h.shape
         x = rms_norm(h, w["input_layernorm"], self.eps)
         q = F.linear(x, w["q_proj"]).view(batch, length, self.heads, self.head_dim)
@@ -176,10 +237,23 @@ class StreamingQwen3VLEncoder:
         k = rms_norm(k, w["k_norm"], self.eps).transpose(1, 2)
         q = q * cos + _swap_halves(q) * sin
         k = k * cos + _swap_halves(k) * sin
-        attn = F.scaled_dot_product_attention(q, k, v.transpose(1, 2), is_causal=True, enable_gqa=True)
+        v = v.transpose(1, 2)
+        if prefix is not None:
+            k = torch.cat((prefix[0], k), dim=2)
+            v = torch.cat((prefix[1], v), dim=2)
+        if prefix is not None and mask is None:
+            # On MPS, short queries select a differently rounded kernel.
+            # Pad only Q to preserve the original square causal SDPA.
+            q = F.pad(q, (0, 0, k.size(2) - length, 0))
+            attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)[:, :, -length:]
+        else:
+            attn = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, is_causal=mask is None, enable_gqa=True
+            )
         h = h + F.linear(attn.transpose(1, 2).reshape(batch, length, -1), w["o_proj"])
         x = rms_norm(h, w["post_attention_layernorm"], self.eps)
-        return h + F.linear(silu_mul_(F.linear(x, w["gate_proj"]), F.linear(x, w["up_proj"])), w["down_proj"])
+        h = h + F.linear(silu_mul_(F.linear(x, w["gate_proj"]), F.linear(x, w["up_proj"])), w["down_proj"])
+        return h, (k, v)
 
     def encode(self, texts: list[str], raise_if_cancelled: Callable[[], None] | None = None) -> TextEncoding:
         """``[B, max_length, layers, dim]`` states and ``[B, max_length]`` mask for ``texts``.
@@ -188,65 +262,97 @@ class StreamingQwen3VLEncoder:
             return self._encode(texts, raise_if_cancelled)
         finally:
             try:
-                if self._sources:
+                if self._buffers:
                     # Also covers exceptions before the layer's completion event.
                     torch.mps.synchronize()
             finally:
                 self._sources.clear()
                 self._buffers.clear()
-                self._readers.clear()  # closes the shard files (8 GB mapped) between requests
+                for reader in self._readers.values():
+                    reader.close()
+                self._readers.clear()
 
     @torch.no_grad()
     def _encode(self, texts: list[str], raise_if_cancelled: Callable[[], None] | None) -> TextEncoding:
         sequences = self._token_ids(texts)
-        states = [self._embed(ids) for ids in sequences]
-        ropes = [self._rope(len(ids)) for ids in sequences]
-        captured: list[list[torch.Tensor]] = [[] for _ in texts]
-        names = {
-            "input_layernorm": "input_layernorm",
-            "post_attention_layernorm": "post_attention_layernorm",
-            **{p: f"self_attn.{p}" for p in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")},
-            **{p: f"mlp.{p}" for p in ("gate_proj", "up_proj", "down_proj")},
-        }
-        depth = self.hidden_layers[-1]
+        paths = {span.path for layer in self._layers for span in layer.spans}
+        paths.add(self._embedding[0])
+        for path in paths:
+            self._readers[path] = path.open("rb")
+        depth = len(self._layers)
         mps = self.device.type == "mps"
-        events = [torch.mps.Event(), torch.mps.Event()] if mps else []
-        stop = Event()
+        size = max(layer.size for layer in self._layers)
+        self._sources = [torch.empty(size, dtype=self.dtype, device="cpu") for _ in range(2 if mps else 1)]
+        if mps:
+            self._buffers = [torch.empty_like(host, device=self.device) for host in self._sources]
+            events = [torch.mps.Event(), torch.mps.Event()]
+            self._advise(0)
+            self._advise(1)
+
+        # Extract the causal prefix once from the first prompt. Publish only
+        # a complete cache, so cancellation cannot leave a partial prefix.
+        p = len(self._prefix)
+        # MPS SDPA for narrow heads can depend on future tokens even
+        # with is_causal=True. Only reuse KV for Qwen's validated head size.
+        reusable = p > 0 and (not mps or self.head_dim == 128)
+        cold = reusable and not self._prefix_kv
+        starts = [p if reusable and (not cold or i > 0) else 0 for i in range(len(texts))]
+        states, ropes, masks = [], [], []
+        for ids, start in zip(sequences, starts, strict=True):
+            length = len(ids) - start
+            states.append(self._embed(ids[start:]))
+            ropes.append(self._rope(length, start))
+            mask = None
+            if start and not (mps and length <= 8):
+                mask = torch.ones((length, len(ids)), dtype=torch.bool, device=self.device).tril(
+                    diagonal=start
+                )
+            masks.append(mask)
+        captured: list[list[torch.Tensor]] = [[] for _ in texts]
+        cache = []
         pool = ThreadPoolExecutor(max_workers=1) if mps else None
-        pending = None
         try:
+            pending = None
             for index in range(depth):
                 if raise_if_cancelled is not None:
                     raise_if_cancelled()
-                slot = index & 1
                 if pool is None:
-                    sources = self._read_layer(index, names, stop)
-                    weights = {key: t.to(self.device, self.dtype) for key, t in sources.items()}
+                    self._read_layer(index)
                 else:
-                    if index >= 2:
-                        events[slot].synchronize()
-                        del self._sources[slot]
-                    sources = pending.result() if pending else self._read_layer(index, names, stop)
-                    pending = None
+                    self._advise(index + 2)
+                    if index == 0:
+                        pending = pool.submit(self._read_layer, 0)
+                    pending.result()
                     if index + 1 < depth:
-                        pending = pool.submit(self._read_layer, index + 1, names, stop)
-                    weights = self._upload(slot, sources)
-                del sources
+                        # Wait before the worker overwrites a host slot as well
+                        # as before the GPU reuses the corresponding device slot.
+                        if index:
+                            events[(index + 1) % 2].synchronize()
+                        pending = pool.submit(self._read_layer, index + 1)
+                weights = self._weights(index)
+                prefix = None
+                if self._prefix_kv:
+                    key, value = self._prefix_kv[index]
+                    prefix = key.to(self.device, non_blocking=mps), value.to(self.device, non_blocking=mps)
                 for i, (cos, sin) in enumerate(ropes):
-                    states[i] = self._layer(states[i], cos, sin, weights)
+                    states[i], kv = self._layer(states[i], cos, sin, weights, prefix, masks[i])
+                    if cold and i == 0:
+                        prefix = (kv[0][:, :, :p], kv[1][:, :, :p])
+                        cache.append(tuple(t.to("cpu", copy=True, non_blocking=mps) for t in prefix))
                     if index + 1 in self.hidden_layers:
-                        captured[i].append(states[i][0, len(self._prefix) :])
+                        captured[i].append(states[i][0, p - starts[i] :])
                 if mps:
-                    events[slot].record()
+                    events[index % 2].record()
                 del weights
-            for slot in self._sources:
-                events[slot].synchronize()
-            self._sources.clear()
+            if mps:
+                for event in events[:depth]:
+                    event.synchronize()
+                self._buffers.clear()
+            if cold:
+                self._prefix_kv = cache
         finally:
             if pool is not None:
-                stop.set()
                 pool.shutdown(cancel_futures=True)
-                pending = None
 
         length = self.cfg.max_length
         embeddings = torch.zeros(len(texts), length, len(self.hidden_layers), self.cfg.dim, dtype=self.dtype)

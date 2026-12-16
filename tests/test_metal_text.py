@@ -28,7 +28,7 @@ def tokenizer_dir():
         pytest.skip("the Qwen3-VL tokenizer is not in the local Hugging Face cache")
 
 
-def _tiny_text_model(tmp_path, tokenizer_dir):
+def _tiny_text_model(tmp_path, tokenizer_dir, head_dim=16):
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
     from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
 
@@ -38,10 +38,14 @@ def _tiny_text_model(tmp_path, tokenizer_dir):
         "num_hidden_layers": 5,
         "num_attention_heads": 4,
         "num_key_value_heads": 2,
-        "head_dim": 16,
+        "head_dim": head_dim,
         "rms_norm_eps": 1e-6,
         "vocab_size": 151936,
-        "rope_scaling": {"rope_type": "default", "mrope_section": [4, 2, 2], "mrope_interleaved": True},
+        "rope_scaling": {
+            "rope_type": "default",
+            "mrope_section": [head_dim // 4, head_dim // 8, head_dim // 8],
+            "mrope_interleaved": True,
+        },
         "rope_theta": 5e6,
     }
     torch.manual_seed(0)
@@ -80,7 +84,7 @@ def test_streaming_rejects_shard_traversal_before_opening_weights(tmp_path, monk
     if not local:
         monkeypatch.setattr(text_module, "cached_snapshot", lambda *args, **kwargs: None)
         monkeypatch.setattr(text_module, "snapshot_download", lambda *args, **kwargs: str(tmp_path))
-    monkeypatch.setattr(text_module, "safe_open", lambda *args, **kwargs: pytest.fail("opened weight"))
+    monkeypatch.setattr(text_module, "read_header", lambda *args, **kwargs: pytest.fail("opened weight"))
     cfg = TextEncoderConfig(
         pretrained=str(tmp_path) if local else QWEN, dim=64, max_length=24, hidden_layers=[1]
     )
@@ -153,8 +157,22 @@ def test_streaming_error_waits_and_releases_shard_storage(tmp_path, tokenizer_di
         ),
     ],
 )
-def test_streaming_encoder_stops_between_layers_and_stays_exact(tmp_path, tokenizer_dir, device):
-    model = _tiny_text_model(tmp_path, tokenizer_dir)
+@pytest.mark.parametrize("head_dim", [16, 128])
+def test_streaming_encoder_stops_between_layers_and_stays_exact(tmp_path, tokenizer_dir, device, head_dim):
+    model = _tiny_text_model(tmp_path, tokenizer_dir, head_dim)
+    if head_dim == 128:
+        # A split layer still has one upload and must preserve the exact
+        # unpadded BF16 decoder states even across cancellation and retry.
+        shards = {"mlp.safetensors": {}, "model.safetensors": {}}
+        weight_map = {}
+        for key, tensor in model.state_dict().items():
+            name = f"model.language_model.{key}"
+            shard = "mlp.safetensors" if ".mlp." in key else "model.safetensors"
+            weight_map[name] = shard
+            shards[shard][name] = tensor.bfloat16().contiguous()
+        for shard, weights in shards.items():
+            save_file(weights, tmp_path / shard)
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     cfg = TextEncoderConfig(pretrained=str(tmp_path), dim=64, max_length=24, hidden_layers=[1, 3, 4])
     encoder = StreamingQwen3VLEncoder(cfg, torch.device(device))
     texts = ["a fox fox fox", ""]
@@ -198,32 +216,107 @@ def test_streaming_encoder_reuses_mps_layer_buffers_and_clears_after_encode(
     encoder = StreamingQwen3VLEncoder(cfg, torch.device("mps"))
     seen_ptrs = []
     readers = set()
+    reads = []
+    uploads = []
+    original_copy = torch.Tensor.copy_
+
+    def copy(dest, src, *args, **kwargs):
+        if dest.is_mps and src.device.type == "cpu" and dest.numel() >= 64:
+            uploads.append((src.data_ptr(), dest.data_ptr(), dest.numel(), kwargs.get("non_blocking")))
+        return original_copy(dest, src, *args, **kwargs)
+
     events = []
     original_event = torch.mps.Event
-    original_reader = encoder._reader
+    original_reader = text_module.read_into
     original = encoder._layer
 
     def event():
         events.append(original_event())
         return events[-1]
 
-    def reader(name):
-        if name.startswith("layers.") and threading.current_thread() is not main_thread:
+    def reader(*args):
+        if threading.current_thread() is not main_thread:
             readers.add(threading.current_thread())
-        return original_reader(name)
+            reads.append(args[2].numel())
+        return original_reader(*args)
 
     main_thread = threading.current_thread()
     monkeypatch.setattr(torch.mps, "Event", event)
-    monkeypatch.setattr(encoder, "_reader", reader)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    monkeypatch.setattr(text_module, "read_into", reader)
 
-    def track(h, cos, sin, w):
+    def track(h, cos, sin, w, *args):
+        assert len({v.untyped_storage().data_ptr() for v in w.values()}) == 1
         seen_ptrs.append(w["q_proj"].data_ptr())
-        return original(h, cos, sin, w)
+        return original(h, cos, sin, w, *args)
 
     monkeypatch.setattr(encoder, "_layer", track)
     encoder.encode(["a fox"])
-    assert len(seen_ptrs) == 4
+    assert len(reads) == len(uploads) == len(seen_ptrs) == 4
+    assert reads == [size for _, _, size, _ in uploads]
+    assert all(non_blocking for *_, non_blocking in uploads)
+    assert uploads[:2] == uploads[2:]
     assert len(set(seen_ptrs)) == len(events) == 2
     assert seen_ptrs[:2] == seen_ptrs[2:]
     assert len(readers) == 1 and not next(iter(readers)).is_alive()
     assert not encoder._buffers and not encoder._sources and not encoder._readers
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(
+                not torch.backends.mps.is_available() or os.environ.get("IRIS_SKIP_GPU_TESTS") == "1",
+                reason="needs an Apple Silicon GPU",
+            ),
+        ),
+    ],
+)
+def test_prefix_cache_matches_upstream_for_changed_and_empty_prompts(
+    tmp_path, tokenizer_dir, monkeypatch, device
+):
+    from types import SimpleNamespace
+
+    from iris3b.text.qwen3_vl import Qwen3VLTextEncoder
+
+    model = _tiny_text_model(tmp_path, tokenizer_dir, head_dim=128)
+    cfg = TextEncoderConfig(pretrained=str(tmp_path), dim=64, max_length=24, hidden_layers=[1, 3, 4])
+    dtype = torch.bfloat16 if device == "mps" else torch.float32
+    model.load_state_dict({k: v.to(dtype) for k, v in model.state_dict().items()}, assign=True)
+    save_file(
+        {f"model.language_model.{k}": v.contiguous() for k, v in model.state_dict().items()},
+        tmp_path / "model.safetensors",
+    )
+    monkeypatch.setattr(
+        transformers.Qwen3VLForConditionalGeneration,
+        "from_pretrained",
+        lambda *a, **k: SimpleNamespace(get_decoder=lambda: model),
+    )
+    reference = Qwen3VLTextEncoder(cfg, device)
+    encoder = StreamingQwen3VLEncoder(cfg, torch.device(device), dtype=dtype)
+    lengths = []
+    embed = encoder._embed
+
+    def track(ids):
+        lengths.append(len(ids))
+        return embed(ids)
+
+    monkeypatch.setattr(encoder, "_embed", track)
+    for texts in (["a fox"], [""], ["a cat and a bird in a tree", ""]):
+        actual = encoder.encode(texts)
+        expected = reference.encode(texts)
+        assert torch.equal(actual.mask, expected.mask.cpu())
+        if device == "mps":
+            assert torch.equal(actual.embeddings, expected.embeddings.cpu())
+        else:
+            torch.testing.assert_close(actual.embeddings, expected.embeddings.cpu(), atol=1e-5, rtol=1e-4)
+        assert len(encoder._prefix_kv) == 4
+        assert all(
+            t.device.type == "cpu" and t.size(2) == len(encoder._prefix)
+            for pair in encoder._prefix_kv
+            for t in pair
+        )
+    assert lengths[1] == lengths[-1] == len(encoder._suffix)
