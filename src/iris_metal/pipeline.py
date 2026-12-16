@@ -220,7 +220,7 @@ class IrisPipeline:
         if (
             self._engine is None
             and self.device.type == "mps"
-            and load_dit is _ORIG_LOAD_DIT
+            and (load_dit is _ORIG_LOAD_DIT or getattr(load_dit, "_wraps_orig_load_dit", False))
             and any(text not in self._encodings for text in texts)
         ):
             dtype = torch.bfloat16 if self.model == "turbo" else torch.float16

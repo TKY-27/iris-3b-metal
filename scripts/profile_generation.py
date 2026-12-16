@@ -1,6 +1,7 @@
 """Actual pipeline cold/warm generation, image evidence and physical memory."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import time
@@ -57,6 +58,7 @@ def main():
         parser.error(f"output already exists: {args.out}")
     stages = []
     original_loader = pipeline_module.load_dit
+    original_async_loader = getattr(pipeline_module, "begin_async_load_dit", None)
     original_encoder = pipeline_module.StreamingQwen3VLEncoder
 
     def timed_load(*args, **kwargs):
@@ -65,6 +67,39 @@ def main():
         torch.mps.synchronize()
         stages.append({"phase": "dit_load", "seconds": time.perf_counter() - start})
         return model
+
+    timed_load._wraps_orig_load_dit = True
+
+    if original_async_loader is not None:
+
+        @contextlib.contextmanager
+        def timed_async_load(*args, **kwargs):
+            setup_start = time.perf_counter()
+            with original_async_loader(*args, **kwargs) as finish:
+                setup_seconds = time.perf_counter() - setup_start
+                if finish is None:
+                    yield None
+                    return
+
+                def timed_finish():
+                    wait_start = time.perf_counter()
+                    model = finish()
+                    torch.mps.synchronize()
+                    wait_seconds = time.perf_counter() - wait_start
+                    stages.append(
+                        {
+                            "phase": "dit_load",
+                            "seconds": setup_seconds + wait_seconds,
+                            "overlapped": True,
+                            "setup_seconds": setup_seconds,
+                            "wait_seconds": wait_seconds,
+                        }
+                    )
+                    return model
+
+                yield timed_finish
+
+        pipeline_module.begin_async_load_dit = timed_async_load
 
     class TimedEncoder(original_encoder):
         def __init__(self, *args, **kwargs):
