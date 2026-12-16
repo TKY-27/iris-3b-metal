@@ -150,8 +150,8 @@ struct EngineHealth: Decodable, Sendable {
             return String(localized: "This engine uses API \(apiVersion); Iris requires API 1. See Engine update instructions in Settings.")
         }
         if let engineVersion {
-            guard let version = ReleaseVersion(engineVersion), version.major == 0, [3, 5, 6].contains(version.minor) else {
-                return String(localized: "Engine \(engineVersion) is not supported by this app. Use iris-metal 0.3.x, 0.5.x or 0.6.x; see Settings.")
+            guard let version = ReleaseVersion(engineVersion), version.major == 0, [3, 5, 6, 7].contains(version.minor) else {
+                return String(localized: "Engine \(engineVersion) is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x; see Settings.")
             }
         }
         return nil

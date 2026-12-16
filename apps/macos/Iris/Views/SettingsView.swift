@@ -57,7 +57,7 @@ private struct EngineSettings: View {
                     Text(notice).foregroundStyle(.secondary)
                 }
                 DisclosureGroup(String(localized: "Engine update instructions")) {
-                    Text(String(localized: "Use iris-metal 0.3.x, 0.5.x or 0.6.x with this app. Quit Iris before changing the engine. Install the chosen release into a new Python environment, then select its bin/iris-metal here. Keep the old environment until the new one works; select the old path again to roll back."))
+                    Text(String(localized: "Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x with this app. Quit Iris before changing the engine. Install the chosen release into a new Python environment, then select its bin/iris-metal here. Keep the old environment until the new one works; select the old path again to roll back."))
                     Text(String(localized: "For pipx or another package manager, use the tool that owns the installation. App updates do not update Python packages. Checkpoints and the Hugging Face cache can stay where they are."))
                     Link(String(localized: "Official installation guide"), destination: EngineHealth.instructionsURL)
                 }

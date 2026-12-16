@@ -44,10 +44,15 @@ final class EngineController {
     /// An explicit path to the `iris-metal` executable; empty means search the usual places.
     var executablePath: String {
         get { defaults.string(forKey: "enginePath") ?? "" }
-        set { defaults.set(newValue, forKey: "enginePath") }
+        set {
+            defaults.set(newValue, forKey: "enginePath")
+            crashedExecutablePath = nil
+        }
     }
 
     private var process: Process?
+    private var launchedExecutablePath: String?
+    private var crashedExecutablePath: String?
     private var connectionID: UUID?
     private var stopping = false
     private(set) var isRestarting = false
@@ -111,11 +116,21 @@ final class EngineController {
     }
 
     /// Looks again for an engine set up outside the app (or by an AI agent) while Iris was in
-    /// the background.
+    /// the background, without crash-looping a binary that already exited unexpectedly.
     func reprobeIfOffline() async {
         switch state {
         case .failed, .stopped:
             guard !isRestarting else { return }
+            if let health = try? await probeHealth(), health.compatibilityIssue == nil {
+                guard state != .ready, state != .starting, !isRestarting else { return }
+                accept(health)
+                return
+            }
+            guard state != .ready, state != .starting, !isRestarting else { return }
+            guard let executable = resolvedExecutable(),
+                  executable.resolvingSymlinksInPath().path != crashedExecutablePath else {
+                return
+            }
             await connect()
         case .starting, .ready:
             return
@@ -124,6 +139,7 @@ final class EngineController {
 
     func start() async {
         guard state != .starting, state != .ready, !isRestarting else { return }
+        crashedExecutablePath = nil
         await connect()
     }
 
@@ -185,6 +201,7 @@ final class EngineController {
     func restart(grace: Duration = .seconds(10)) async {
         guard !isRestarting else { return }
         isRestarting = true
+        crashedExecutablePath = nil
         defer { isRestarting = false }
         let old = process
         stop()
@@ -231,6 +248,7 @@ final class EngineController {
         state = .starting
         logTail = []
         stopping = false
+        launchedExecutablePath = executable.resolvingSymlinksInPath().path
         let process = Process()
         process.executableURL = executable
         process.arguments = ["serve", "--port", String(port)]
@@ -286,7 +304,12 @@ final class EngineController {
 
     private func accept(_ health: EngineHealth) {
         self.health = health
-        state = health.compatibilityIssue.map(State.failed) ?? .ready
+        if let issue = health.compatibilityIssue {
+            state = .failed(issue)
+        } else {
+            crashedExecutablePath = nil
+            state = .ready
+        }
     }
 
     private func appendLog(_ text: String) {
@@ -302,6 +325,7 @@ final class EngineController {
         guard let process, ObjectIdentifier(process) == exited else { return }
         self.process = nil
         guard !stopping else { return }
+        crashedExecutablePath = launchedExecutablePath
         state = .failed(String(localized: "The engine stopped unexpectedly (exit code \(code))."))
     }
 }

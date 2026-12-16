@@ -126,6 +126,30 @@ final class EngineSetupTests: XCTestCase {
         XCTAssertEqual(engine.state, .ready)
     }
 
+    func testReprobeDoesNotCrashLoopAFailedProcess() async throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let marker = folder + "/runs.txt"
+        let crashing = folder + "/iris-metal"
+        try Data("#!/bin/sh\necho run >> \"\(marker)\"\nexit 1\n".utf8).write(to: URL(fileURLWithPath: crashing))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: crashing)
+
+        let suite = "IrisCrashGuard-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let engine = EngineController(defaults: defaults) { _ in throw EngineError.unreachable }
+        engine.executablePath = crashing
+        await engine.start()
+        guard case .failed = engine.state else { return XCTFail("\(engine.state)") }
+        let runsAfterStart = try String(contentsOfFile: marker, encoding: .utf8).split(separator: "\n").count
+        XCTAssertEqual(runsAfterStart, 1)
+
+        // Switching back to the app must not relaunch the crashing binary in a loop.
+        await engine.reprobeIfOffline()
+        let runsAfterReprobe = try String(contentsOfFile: marker, encoding: .utf8).split(separator: "\n").count
+        XCTAssertEqual(runsAfterReprobe, 1)
+    }
+
     // MARK: - Installer
 
     func testInstallerParsesChecksumsAndVersions() {

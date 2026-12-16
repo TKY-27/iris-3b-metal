@@ -27,8 +27,7 @@ enum Workflow: String, Codable, CaseIterable, Identifiable, Sendable {
     var needsImage: Bool { self != .create }
 
     /// What the composer offers for an attached image. Restoration comes only with upscaling:
-    /// the model was trained on 4× enlargements, and at the same size it redraws fine structure
-    /// (`scripts/restore_study.py`).
+    /// the model was trained on 4× enlargements, and at the same size it redraws fine structure.
     static let imageWorkflows: [Workflow] = [.upscale, .depth]
 }
 
