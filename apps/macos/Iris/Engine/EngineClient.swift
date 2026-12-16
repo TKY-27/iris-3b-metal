@@ -186,24 +186,12 @@ struct EngineClient: Sendable {
     }
 
     func submit(_ request: GenerationRequest) async throws -> String {
-        var urlRequest = URLRequest(url: baseURL.appending(path: "images"))
-        urlRequest.httpMethod = "POST"
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlRequest.httpBody = try request.submissionData()
-        struct Submitted: Decodable { let id: String }
-        let submitted: Submitted = try await decode(send(urlRequest))
-        return submitted.id
+        try await post("images", body: request.submissionData(), type: "application/json")
     }
 
     /// Depth or upscaling of an image, sent as PNG.
     func submit(_ workflow: Workflow, png: Data) async throws -> String {
-        let endpoint = workflow == .depth ? "depth" : "upscale"
-        var request = URLRequest(url: baseURL.appending(path: endpoint))
-        request.httpMethod = "POST"
-        request.httpBody = png
-        struct Submitted: Decodable { let id: String }
-        let submitted: Submitted = try decode(await send(request))
-        return submitted.id
+        try await post(workflow == .depth ? "depth" : "upscale", body: png)
     }
 
     /// Waits `wait` seconds for a newer revision.
@@ -223,6 +211,17 @@ struct EngineClient: Sendable {
         var request = URLRequest(url: baseURL.appending(path: "jobs/\(job)"))
         request.httpMethod = "DELETE"
         _ = try await send(request)
+    }
+
+    /// Submits a job and returns its id.
+    private func post(_ path: String, body: Data, type: String? = nil) async throws -> String {
+        var request = URLRequest(url: baseURL.appending(path: path))
+        request.httpMethod = "POST"
+        request.setValue(type, forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        struct Submitted: Decodable { let id: String }
+        let submitted: Submitted = try await decode(send(request))
+        return submitted.id
     }
 
     private func get(_ path: String) async throws -> Data {

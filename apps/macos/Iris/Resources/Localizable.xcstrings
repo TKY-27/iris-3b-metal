@@ -1585,19 +1585,19 @@
         }
       }
     },
-    "Flowers respond to the pointer and animate while an image is being made.": {
+    "Flowers respond to the pointer. They hold still while an image is being made, leaving the GPU to the engine.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Flowers respond to the pointer and animate while an image is being made."
+            "value": "Flowers respond to the pointer. They hold still while an image is being made, leaving the GPU to the engine."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "花がポインタに反応し、画像の生成中に動きます。"
+            "value": "花がポインタに反応します。画像の生成中はGPUをエンジンに譲るため静止します。"
           }
         }
       }

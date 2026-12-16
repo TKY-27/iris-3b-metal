@@ -2,7 +2,8 @@ import MetalKit
 import SwiftUI
 import os
 
-/// Decorative canvas respecting reduced motion.
+/// Decorative canvas. It holds a still frame under Reduce Motion, while its window is in the
+/// background, and while the engine runs, which leaves the shared GPU to the engine.
 struct IrisCanvas<Content: View>: View {
     /// 0 idle, 1 generating.
     var energy: Double = 0
@@ -17,6 +18,7 @@ struct IrisCanvas<Content: View>: View {
     @State private var pointer = FieldPointer()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appearsActive) private var appearsActive
     @AppStorage(FieldSettings.animatesKey) private var animates = true
     @Environment(Generator.self) private var generator
 
@@ -29,8 +31,7 @@ struct IrisCanvas<Content: View>: View {
                         dark: colorScheme == .dark || opaque, opaque: opaque,
                         center: SIMD2(Float(center.x), Float(center.y))
                     ),
-                    animated: animates && !reduceMotion,
-                    engineBusy: generator.isBusy,
+                    animated: animates && !reduceMotion && appearsActive && !generator.isBusy,
                     pointer: pointer
                 )
                 .accessibilityHidden(true)
@@ -77,7 +78,6 @@ struct FieldParameters: Equatable {
 private struct IrisFieldView: NSViewRepresentable {
     let parameters: FieldParameters
     let animated: Bool
-    let engineBusy: Bool
     let pointer: FieldPointer
 
     func makeCoordinator() -> FieldRenderer {
@@ -107,11 +107,8 @@ private struct IrisFieldView: NSViewRepresentable {
         guard let view = view as? FieldMTKView else { return }
         let renderer = context.coordinator
         let needsFrame = renderer.target != parameters || renderer.animated != animated
-            || renderer.engineBusy != engineBusy
         renderer.target = parameters
         renderer.animated = animated
-        renderer.engineBusy = engineBusy
-        view.preferredFramesPerSecond = engineBusy ? 30 : 60
         if needsFrame { view.wake() }
     }
 
@@ -173,7 +170,6 @@ final class FieldMTKView: MTKView {
 final class FieldRenderer: NSObject, MTKViewDelegate {
     var target = FieldParameters()
     var animated = true
-    var engineBusy = false
     var lastInteraction = CACurrentMediaTime()
 
     private let pointer: FieldPointer
@@ -183,7 +179,8 @@ final class FieldRenderer: NSObject, MTKViewDelegate {
     private var motion: Float = 0
     private var wasInside = false
     private var lastFrame: CFTimeInterval?
-    private let start = CACurrentMediaTime()
+    /// Animation time, kept while still so that pausing does not change the picture.
+    private var time: Float = 0
     private let inFlight = DispatchSemaphore(value: 2)
 
     init(pointer: FieldPointer) {
@@ -207,14 +204,13 @@ final class FieldRenderer: NSObject, MTKViewDelegate {
         else { return }
 
         let now = CACurrentMediaTime()
-        let time: Float
         if animated {
-            step(Float(min(max(now - (lastFrame ?? now), 1.0 / 240), 1.0 / 20)))
-            time = Float((now - start).truncatingRemainder(dividingBy: 10_000))
+            let dt = Float(min(max(now - (lastFrame ?? now), 1.0 / 240), 1.0 / 20))
+            step(dt)
+            time = (time + dt).truncatingRemainder(dividingBy: 10_000)
         } else {
             current = target
             touch = 0
-            time = 0
         }
         lastFrame = now
 
@@ -238,7 +234,8 @@ final class FieldRenderer: NSObject, MTKViewDelegate {
         commands.addCompletedHandler { [inFlight] _ in inFlight.signal() }
         commands.commit()
         submitted = true
-        if !animated || (!engineBusy && target.energy == 0 && now - lastInteraction > 3) {
+        // nothing moves without the pointer once the state has eased in
+        if !animated || now - lastInteraction > 3 {
             view.isPaused = true
             view.enableSetNeedsDisplay = true
         }

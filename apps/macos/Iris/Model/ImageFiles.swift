@@ -18,10 +18,11 @@ enum ImageFiles {
     private static let decoding = DispatchQueue(label: "Iris.ThumbnailDecoder", qos: .userInitiated)
 
     /// The image at `url`, at most `maxPixels` on its long side and upright.
-    /// Reattachments supply unique cache versions.
-    static func thumbnail(of url: URL, maxPixels: Int, version: String? = nil) async -> CGImage? {
-        let key = "\(url.path)#\(maxPixels)#\(version ?? "")"
-        if let cached = cache.images.object(forKey: key as NSString) { return cached }
+    /// Reattachments supply unique cache versions. Full-size images pass `cached: false`,
+    /// since one 4096-pixel result would push every thumbnail out of the cache.
+    static func thumbnail(of url: URL, maxPixels: Int, version: String? = nil, cached: Bool = true) async -> CGImage? {
+        let key = cached ? "\(url.path)#\(maxPixels)#\(version ?? "")" : nil
+        if let key, let image = cache.images.object(forKey: key as NSString) { return image }
         guard !Task.isCancelled else { return nil }
         // cards scrolled away skip decoding
         let cancelled = OSAllocatedUnfairLock(initialState: false)
@@ -37,8 +38,8 @@ enum ImageFiles {
         }
     }
 
-    private static func decode(_ url: URL, maxPixels: Int, key: String) -> CGImage? {
-        if let cached = cache.images.object(forKey: key as NSString) { return cached }
+    private static func decode(_ url: URL, maxPixels: Int, key: String?) -> CGImage? {
+        if let key, let image = cache.images.object(forKey: key as NSString) { return image }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -47,7 +48,7 @@ enum ImageFiles {
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ]
         let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        if let image { cache.images.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height) }
+        if let key, let image { cache.images.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height) }
         return image
     }
 

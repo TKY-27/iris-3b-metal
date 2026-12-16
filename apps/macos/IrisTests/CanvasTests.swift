@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class CanvasTests: XCTestCase {
-    func testBackgroundKeepsDrawingWhileEngineIsBusy() async throws {
+    func testFieldPausesOnceIdleOrStill() async throws {
         let pipeline = try XCTUnwrap(FieldPipeline.shared)
         let view = FieldMTKView(frame: NSRect(x: 0, y: 0, width: 128, height: 128), device: pipeline.device)
         let renderer = FieldRenderer(pointer: FieldPointer())
@@ -30,17 +30,18 @@ final class CanvasTests: XCTestCase {
             XCTAssertEqual(completed.status, .completed)
         }
 
-        renderer.lastInteraction = CACurrentMediaTime() - 5
-        renderer.engineBusy = true
+        // a recent pointer keeps frames coming
+        renderer.lastInteraction = CACurrentMediaTime()
         view.isPaused = false
         try draw()
         XCTAssertFalse(view.isPaused)
 
-        renderer.engineBusy = false
+        renderer.lastInteraction = CACurrentMediaTime() - 5
         try draw()
         XCTAssertTrue(view.isPaused)
 
-        renderer.engineBusy = true
+        // still (Reduce Motion, a background window or a running engine): one frame, then no more
+        renderer.lastInteraction = CACurrentMediaTime()
         renderer.animated = false
         view.isPaused = false
         try draw()

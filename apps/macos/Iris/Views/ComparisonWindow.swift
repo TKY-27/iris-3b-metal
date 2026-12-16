@@ -61,8 +61,8 @@ private struct ComparisonViewer: View {
         .navigationSubtitle(subtitle)
         .toolbar { zoomControls }
         .task(id: after) {
-            async let original = ImageFiles.thumbnail(of: before, maxPixels: 8192)
-            async let result = ImageFiles.thumbnail(of: after, maxPixels: 8192)
+            async let original = ImageFiles.thumbnail(of: before, maxPixels: 8192, cached: false)
+            async let result = ImageFiles.thumbnail(of: after, maxPixels: 8192, cached: false)
             if let original = await original, let result = await result {
                 images = (original, result)
             } else {

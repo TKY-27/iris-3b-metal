@@ -26,7 +26,7 @@ private struct GeneralSettings: View {
                 }
                 Toggle(String(localized: "Animate iris flowers"), isOn: $animates)
                     .disabled(reduceMotion)
-                    .help(reduceMotion ? String(localized: "Reduce Motion is enabled in macOS Accessibility settings.") : String(localized: "Flowers respond to the pointer and animate while an image is being made."))
+                    .help(reduceMotion ? String(localized: "Reduce Motion is enabled in macOS Accessibility settings.") : String(localized: "Flowers respond to the pointer. They hold still while an image is being made, leaving the GPU to the engine."))
             }
             Section("Updates") {
                 LabeledContent(String(localized: "App version"), value: "\(updates.appVersion) (\(UpdateChecker.installedBuild))")

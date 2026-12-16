@@ -442,6 +442,18 @@ final class WorkflowTests: XCTestCase {
                           try XCTUnwrap(freshImage.dataProvider?.data) as Data)
     }
 
+    /// Full-size images bypass the thumbnail cache, so they always show the file as it is now.
+    func testUncachedImageReadsTheCurrentFile() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).bmp")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try solidBMP(blue: false).write(to: url)
+        let first = await ImageFiles.thumbnail(of: url, maxPixels: 8192, cached: false)
+        try solidBMP(blue: true).write(to: url, options: .atomic)
+        let second = await ImageFiles.thumbnail(of: url, maxPixels: 8192, cached: false)
+        XCTAssertNotEqual(try XCTUnwrap(first?.dataProvider?.data) as Data,
+                          try XCTUnwrap(second?.dataProvider?.data) as Data)
+    }
+
     /// A 1024 x 768 PNG, which the engine reduces before enlarging it.
     private func landscapePNG() throws -> URL {
         let context = try XCTUnwrap(CGContext(
