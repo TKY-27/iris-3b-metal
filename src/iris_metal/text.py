@@ -29,10 +29,10 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 
 from iris3b.config import TextEncoderConfig
-from iris3b.nn.modulation import silu_mul_
 from iris3b.text.base import TextEncoding
 from iris3b.text.qwen3_vl import _PROMPT_PREFIX, _PROMPT_SUFFIX
 from iris_metal.cache import cached_snapshot
+from iris_metal.kernels import silu_mul_
 
 logger = logging.getLogger(__name__)
 

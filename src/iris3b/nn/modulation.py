@@ -1,15 +1,7 @@
 """AdaLN modulation helpers and shared-core builders."""
 
 import torch
-import torch.nn.functional as F
 from torch import nn
-
-try:
-    from iris_metal.kernels import silu_mul_
-except ImportError:  # upstream iris3b without iris_metal installed
-
-    def silu_mul_(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        return F.silu(a) * b
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
