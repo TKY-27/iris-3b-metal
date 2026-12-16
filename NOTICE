@@ -24,7 +24,7 @@ The original README is preserved as UPSTREAM_README.md. Packaging, dependency
 groups, formatting and ignore rules have changed.
 
 Changes under src/iris3b/ include shape-aware retries in data/datasets.py,
-the deterministic Turbo sampler from Speridlabs revision
+linter condition simplification in train/optim.py, the deterministic Turbo sampler from Speridlabs revision
 cee0c130a62a9c288ad8918f1f7cdf23cc228d69 and pre-clamp checks in sampling.py.
 Inference changes cover guidance in flow/solver.py, colour correction in
 downstream/restoration.py, conditioning and token reuse in models/dit.py and
