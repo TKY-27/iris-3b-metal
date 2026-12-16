@@ -29,11 +29,12 @@ struct EntryActions {
 
     var canRunAgain: Bool { entry.request != nil || hasInput }
 
-    /// Upscaling must enlarge the result.
+    /// Upscaling must be possible with the current options. A processed result's size is read off
+    /// the main thread first (`ImageFiles.measure`); until then the action is not offered.
     var canUpscale: Bool {
         guard entry.isDone, entry.workflow != .depth else { return false }
-        let size = entry.request.map { CGSize(width: $0.width, height: $0.height) } ?? ImageFiles.pixelSize(of: imageURL)
-        return size.map { Upscaling.refusal(for: $0) == nil } ?? false
+        let size = entry.request.map { CGSize(width: $0.width, height: $0.height) } ?? ImageFiles.measuredSize(of: imageURL)
+        return size.map { Upscaling.refusal(for: $0, budget: workspace.processing.upscaleBudget) == nil } ?? false
     }
 
     var canEstimateDepth: Bool { entry.isDone && entry.workflow != .depth }
@@ -51,14 +52,15 @@ struct EntryActions {
 
     /// Regenerate with the saved or new seed.
     func runAgain(newSeed: Bool) {
-        generator.rerun(entry, newSeed: newSeed, in: conversation, library: library, engine: engine)
+        generator.rerun(entry, newSeed: newSeed, in: conversation, options: workspace.processing, library: library, engine: engine)
         selectStarted()
     }
 
     /// Process this result into a new entry.
     func process(_ workflow: Workflow) {
         generator.process(
-            workflow, image: imageURL, named: entry.fileName, in: conversation, library: library, engine: engine
+            workflow, image: imageURL, named: entry.fileName, in: conversation, options: workspace.processing,
+            library: library, engine: engine
         )
         selectStarted()
     }

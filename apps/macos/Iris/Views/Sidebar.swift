@@ -79,7 +79,7 @@ private struct WorkingIndicator: View {
     var body: some View {
         ProgressView()
             .controlSize(.mini)
-            .accessibilityLabel("Generating")
+            .accessibilityLabel(String(localized: "Generating"))
     }
 }
 
@@ -87,15 +87,7 @@ private struct WorkingIndicator: View {
 private struct SidebarFooter: View {
     var body: some View {
         HStack(spacing: 8) {
-            SettingsLink {
-                HStack(spacing: 8) {
-                    Image(systemName: "gearshape").frame(width: 18)
-                    Text(String(localized: "Settings"))
-                }
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help(String(localized: "Settings (⌘,)"))
+            ControlsButton(placement: .sidebar)
             Spacer(minLength: 0)
             EngineStatus()
         }

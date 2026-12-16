@@ -252,8 +252,10 @@ final class EngineSetupTests: XCTestCase {
         facts.japanese = true
         let japanese = AgentPrompt.make(facts)
         XCTAssertFalse(japanese.contains("alice"))
-        XCTAssertTrue(japanese.contains("sudo を使わない"))
+        XCTAssertTrue(japanese.contains("sudoを使わないでください"))
         XCTAssertTrue(japanese.contains("curl -fsS http://127.0.0.1:8790/v1/health"))
+        XCTAssertTrue(japanese.contains("未ダウンロードのモデル：turbo"))
+        XCTAssertFalse(japanese.contains("Python パッケージ"), "no space between Japanese and Latin text")
     }
 
     // MARK: - Model hub
@@ -363,13 +365,150 @@ final class EngineSetupTests: XCTestCase {
         let model = "Iris-3B Turbo", size = "6 GB"
         XCTAssertEqual(
             String(localized: "\(model) is not downloaded yet (\(size)). It also downloads on first use.", bundle: japanese),
-            "Iris-3B Turbo はまだダウンロードされていません（6 GB）。初めて使うときにも自動でダウンロードされます。"
+            "Iris-3B Turboはまだダウンロードされていません（6 GB）。初回使用時にも自動でダウンロードされます。"
         )
         let name = "uv", status = 2
         XCTAssertEqual(
             String(localized: "\(name) stopped with exit code \(status). See the log for details.", bundle: japanese),
-            "uv が終了コード 2 で停止しました。詳しくはログを確認してください。"
+            "uvが終了コード2で停止しました。詳しくはログを確認してください。"
         )
+        XCTAssertEqual(String(localized: "All Images", bundle: japanese), "全ての画像")
+        XCTAssertEqual(String(localized: "Release GPU Memory", bundle: japanese), "GPUメモリを解放")
+    }
+
+    // MARK: - Engine versions, launch and memory
+
+    func testEngineVersionsParseLeniently() {
+        let cases: [(String, Int, Int?)] = [
+            ("0.7.0", 0, 7), ("1.0.0rc1", 1, 0), ("1.1.dev3+g12ab", 1, 1), ("v1.2.3", 1, 2),
+            ("0+unknown", 0, nil), ("1", 1, nil), ("0.6.1.post2", 0, 6),
+        ]
+        for (text, major, minor) in cases {
+            let version = EngineVersion(text)
+            XCTAssertEqual(version?.major, major, text)
+            XCTAssertEqual(version?.minor, minor, text)
+        }
+        for text in ["", "garbage", "v", ".1.0", "1.0 beta"] {
+            XCTAssertNil(EngineVersion(text), text)
+        }
+        // app updates stay strict
+        XCTAssertNil(ReleaseVersion("1.0.0rc1"))
+        XCTAssertNil(ReleaseVersion("0+unknown"))
+    }
+
+    func testHealthDecodesUnloadSupportOnlyWhenReported() throws {
+        let current = try JSONDecoder().decode(EngineHealth.self, from: Data(#"""
+        {"resident": null, "queued": 0, "engine_version": "1.0.0", "api_version": 1, "supports_unload": true}
+        """#.utf8))
+        XCTAssertEqual(current.supportsUnload, true)
+        let older = try JSONDecoder().decode(EngineHealth.self, from: Data(#"""
+        {"resident": "text-to-image", "queued": 0, "engine_version": "0.7.0", "api_version": 1}
+        """#.utf8))
+        XCTAssertNil(older.supportsUnload)
+    }
+
+    func testLaunchEnvironmentNamesIrisAsTheParent() {
+        let environment = EngineController.launchEnvironment(base: ["PATH": "/usr/bin", "IRIS_PARENT_PID": "1"], pid: 4321)
+        XCTAssertEqual(environment["IRIS_PARENT_PID"], "4321")
+        XCTAssertEqual(environment["PATH"], "/usr/bin")
+        XCTAssertEqual(EngineController.launchEnvironment()["IRIS_PARENT_PID"], String(getpid()))
+    }
+
+    /// Choosing an engine runs it even when another engine already answers on the port, and the
+    /// launched process learns Iris's process id. An engine Iris launched without unload support
+    /// is stopped to free memory and stays stopped until the next request.
+    func testUsingAnEngineLaunchesItAndReleasingMemoryStopsIt() async throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let script = folder + "/bin/iris-metal"
+        try FileManager.default.createDirectory(atPath: folder + "/bin", withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho \"$IRIS_PARENT_PID\" > \"$(dirname \"$0\")/launched\"\nexec sleep 30\n".utf8)
+            .write(to: URL(fileURLWithPath: script))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        let suite = "IrisExplicitUse-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // a foreign engine answers on every port
+        let engine = EngineController(defaults: defaults) { _ in
+            EngineHealth(resident: "text-to-image", queued: 0, engineVersion: "0.7.0", apiVersion: 1)
+        }
+        await engine.start()
+        XCTAssertEqual(engine.state, .ready)
+        XCTAssertFalse(engine.canReleaseMemory, "an attached engine without unload is left alone")
+        let released = await engine.releaseMemory()
+        XCTAssertFalse(released)
+
+        await engine.use(URL(fileURLWithPath: script))
+        defer { engine.stop() }
+        XCTAssertEqual(engine.state, .ready)
+        let marker = folder + "/bin/launched"
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: marker), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pid = try String(contentsOfFile: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(pid, String(getpid()))
+
+        XCTAssertTrue(engine.canReleaseMemory)
+        let stopped = await engine.releaseMemory()
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(engine.state, .stopped)
+        XCTAssertTrue(engine.stoppedToSaveMemory)
+        await engine.reprobeIfOffline()  // returning to the app does not wake it
+        XCTAssertEqual(engine.state, .stopped)
+        await engine.start()
+        XCTAssertEqual(engine.state, .ready)
+        XCTAssertFalse(engine.stoppedToSaveMemory)
+    }
+
+    /// The installer moves a verified environment into place and points its scripts at the new
+    /// location; a venv writes its absolute path into each script's first line.
+    func testInstallerSwapMovesTheStagedEnvironmentAndFixesItsScripts() throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let target = URL(fileURLWithPath: folder + "/Engine")
+        let staging = EngineInstaller.stagingFolder(for: target)
+        XCTAssertEqual(staging.lastPathComponent, "Engine.installing")
+        let bin = staging.appending(path: "bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data("#!\(staging.path)/bin/python3.12\nimport sys\n".utf8).write(to: bin.appending(path: "iris-metal"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appending(path: "iris-metal").path)
+        try Data("#!/bin/sh\necho other\n".utf8).write(to: bin.appending(path: "tool"))
+        try FileManager.default.createSymbolicLink(atPath: bin.appending(path: "python").path, withDestinationPath: "/usr/bin/python3")
+
+        try EngineInstaller.swap(staging, into: target)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        let script = try String(contentsOf: target.appending(path: "bin/iris-metal"), encoding: .utf8)
+        XCTAssertEqual(script, "#!\(target.path)/bin/python3.12\nimport sys\n")
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: target.appending(path: "bin/iris-metal").path))
+        XCTAssertEqual(try String(contentsOf: target.appending(path: "bin/tool"), encoding: .utf8), "#!/bin/sh\necho other\n")
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: target.appending(path: "bin/python").path), "/usr/bin/python3"
+        )
+    }
+
+    func testModelFolderPrefersThePinnedSnapshot() throws {
+        let hub = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: hub) }
+        let model = ModelInfo(id: "turbo", repo: "speridlabs/iris-3b", revision: "adc05b9")
+        XCTAssertNil(ModelManager.folder(for: model, cacheDir: hub))
+        let repository = hub + "/models--speridlabs--iris-3b"
+        try FileManager.default.createDirectory(atPath: repository + "/snapshots/adc05b9", withIntermediateDirectories: true)
+        XCTAssertEqual(ModelManager.folder(for: model, cacheDir: hub)?.path, repository + "/snapshots/adc05b9")
+        let other = ModelInfo(id: "original", repo: "speridlabs/iris-3b", revision: "7445443")
+        XCTAssertEqual(ModelManager.folder(for: other, cacheDir: hub)?.path, repository)
+        XCTAssertNil(ModelManager.folder(for: ModelInfo(id: "unknown"), cacheDir: hub))
+    }
+
+    func testQuittingWarnsAboutEveryKindOfWorkInProgress() throws {
+        XCTAssertNil(QuitWarning(generating: false, queued: 0, installing: false, downloading: false))
+        let generating = try XCTUnwrap(QuitWarning(generating: true, queued: 2, installing: false, downloading: false))
+        XCTAssertEqual(generating.title, String(localized: "Stop the current request and quit?"))
+        XCTAssertEqual(generating.message.split(separator: "\n").count, 1)
+        let everything = try XCTUnwrap(QuitWarning(generating: true, queued: 0, installing: true, downloading: true))
+        XCTAssertEqual(everything.title, String(localized: "Quit while work is in progress?"))
+        XCTAssertEqual(everything.message.split(separator: "\n").count, 3)
+        XCTAssertNotNil(QuitWarning(generating: false, queued: 0, installing: false, downloading: true))
     }
 
     // MARK: - Helpers

@@ -26,6 +26,10 @@ struct IrisApp: App {
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesButton().environment(delegate.updates)
             }
+            // Settings… (⌘,) opens the panel inside the window, where every setting lives
+            CommandGroup(replacing: .appSettings) {
+                OpenControlsButton().environment(delegate.workspace)
+            }
             CommandGroup(replacing: .newItem) {
                 Button(String(localized: "New Image")) { delegate.workspace.newImage() }
                     .keyboardShortcut("n")
@@ -36,6 +40,19 @@ struct IrisApp: App {
                 GalleryVisibilityButton()
                     .environment(delegate.workspace)
                     .keyboardShortcut("g", modifiers: [.command, .shift])
+                DetailsVisibilityButton()
+                    .environment(delegate.workspace)
+                    .keyboardShortcut("i")
+            }
+            CommandMenu(String(localized: "Image")) {
+                RequestCommands()
+                    .environment(delegate.workspace)
+                    .environment(delegate.generator)
+                    .environment(delegate.engine)
+                    .environment(delegate.library)
+            }
+            CommandGroup(replacing: .help) {
+                HelpLinks()
             }
             CommandGroup(after: .textEditing) {
                 Button(String(localized: "Find Images…")) { delegate.workspace.focusSearch() }
@@ -65,20 +82,73 @@ struct IrisApp: App {
                 .environment(\.locale, .iris)
                 .environment(delegate.updates)
                 .environment(delegate.generator)
+                .environment(delegate.workspace)
         }
         .windowResizability(.contentSize)
         .restorationBehavior(.disabled)
+    }
+}
 
-        Settings {
-            SettingsView()
-                .environment(\.locale, .iris)
-                .environment(delegate.updates)
-                .environment(delegate.engine)
-                .environment(delegate.models)
-                .environment(delegate.installer)
-                .environment(delegate.library)
-                .environment(delegate.generator)
+/// Settings… in the app menu: the main window comes forward with its Settings panel open.
+struct OpenControlsButton: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.openWindow) private var openWindow
+    var section: ControlsSection?
+    var title = String(localized: "Settings…")
+
+    var body: some View {
+        Button(title) {
+            openWindow(id: "main")
+            workspace.openControls(section)
         }
+        .keyboardShortcut(section == nil ? KeyboardShortcut(",") : nil)
+    }
+}
+
+/// View › Show Details (⌘I): the inspector beside the gallery.
+struct DetailsVisibilityButton: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        Button(workspace.showsDetails ? String(localized: "Hide Details") : String(localized: "Show Details")) {
+            workspace.toggleDetails()
+        }
+    }
+}
+
+/// Image › Generate (⌘↩) and Stop (⌘.), the prompt bar's send and stop as menu commands.
+struct RequestCommands: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(Generator.self) private var generator
+    @Environment(EngineController.self) private var engine
+    @Environment(Library.self) private var library
+
+    var body: some View {
+        Button(workspace.workflow == .create ? String(localized: "Generate") : workspace.workflow.title) {
+            workspace.send(generator: generator, library: library, engine: engine)
+        }
+        .keyboardShortcut(.return)
+        .disabled(!workspace.canSend(generator: generator, library: library, engine: engine))
+        Button(String(localized: "Stop")) { generator.cancel(engine: engine) }
+            .keyboardShortcut(".")
+            .disabled(!generator.isBusy)
+        Divider()
+        OpenControlsButton(section: .generation, title: String(localized: "Generation Settings…"))
+        OpenControlsButton(section: .processing, title: String(localized: "Image Processing Settings…"))
+    }
+}
+
+/// Help: the guide, engine setup and updates on GitHub.
+struct HelpLinks: View {
+    @Environment(\.openURL) private var openURL
+
+    static let guide = URL(string: "https://github.com/TKY-27/iris-3b-metal#readme")!
+    static let updates = URL(string: "https://github.com/TKY-27/iris-3b-metal/blob/main/docs/macos-updates.md")!
+
+    var body: some View {
+        Button(String(localized: "Iris Help")) { openURL(Self.guide) }
+        Button(String(localized: "Engine Setup Guide")) { openURL(EngineHealth.instructionsURL) }
+        Button(String(localized: "Installing and Updating Iris")) { openURL(Self.updates) }
     }
 }
 
@@ -107,15 +177,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            guard generator.isBusy else { return .terminateNow }
+            guard let warning = QuitWarning(
+                generating: generator.isBusy, queued: generator.queued.count,
+                installing: installer.isRunning, downloading: models.download != nil
+            ) else { return .terminateNow }
             let alert = NSAlert()
-            alert.messageText = String(localized: "Stop the current request and quit?")
-            alert.informativeText = generator.queued.isEmpty
-                ? String(localized: "The image in progress will not be finished.")
-                : String(localized: "The image in progress will not be finished, and the \(generator.queued.count) queued after it will not be made.")
+            alert.messageText = warning.title
+            alert.informativeText = warning.message
             alert.addButton(withTitle: String(localized: "Quit"))
             alert.addButton(withTitle: String(localized: "Cancel"))
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+            installer.cancel()
+            if models.download != nil { models.cancelDownload(client: engine.client) }
+            guard generator.isBusy else { return .terminateNow }
             Task {
                 await generator.cancelAndWait(engine: engine)
                 sender.reply(toApplicationShouldTerminate: true)
@@ -129,5 +203,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             engine.stop()
             library.flush()
         }
+    }
+}
+
+/// What quitting now would interrupt, worded for the confirmation alert; nil when nothing would.
+struct QuitWarning: Equatable {
+    let title: String
+    let message: String
+
+    init?(generating: Bool, queued: Int, installing: Bool, downloading: Bool) {
+        var lines: [String] = []
+        if generating {
+            lines.append(queued == 0
+                ? String(localized: "The image in progress will not be finished.")
+                : String(localized: "The image in progress will not be finished, and the \(queued) queued after it will not be made."))
+        }
+        if installing {
+            lines.append(String(localized: "The engine installation stops; the current engine stays as it was."))
+        }
+        if downloading {
+            lines.append(String(localized: "The model download stops; start it again at any time."))
+        }
+        guard !lines.isEmpty else { return nil }
+        title = generating && !installing && !downloading
+            ? String(localized: "Stop the current request and quit?")
+            : String(localized: "Quit while work is in progress?")
+        message = lines.joined(separator: "\n")
     }
 }

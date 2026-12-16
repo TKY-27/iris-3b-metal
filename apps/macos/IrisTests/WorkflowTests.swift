@@ -588,4 +588,83 @@ final class WorkflowTests: XCTestCase {
         XCTAssertEqual(ImageFiles.pixelSize(of: library.inputURL(entry.id)), CGSize(width: 1024, height: 768))
         library.flush()
     }
+
+    /// The processing options reach the engine: without the budget an 800 × 600 image is enlarged
+    /// as it is, a larger one is refused with the engine's reason, and depth takes its resolution.
+    /// Opt-in against the stand-in engine, like the others.
+    func testProcessingOptionsReachTheEngine() async throws {
+        let engine = try await runningTestEngine()
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = Library(store: LibraryStore(root: root))
+        let generator = Generator()
+        let small = try png(width: 800, height: 600)
+        let large = try png(width: 1024, height: 768)
+        defer {
+            try? FileManager.default.removeItem(at: small)
+            try? FileManager.default.removeItem(at: large)
+        }
+        var options = ProcessingOptions()
+        options.upscaleBudget = false
+        options.colorFix = false
+
+        func run(_ workflow: Workflow, _ input: URL) async throws -> Entry {
+            let conversation = try XCTUnwrap(generator.process(
+                workflow, image: input, named: "photo.png", in: nil, options: options, library: library, engine: engine
+            ))
+            while generator.isBusy { try await Task.sleep(for: .milliseconds(20)) }
+            return try XCTUnwrap(library.conversation(conversation)?.entries.first)
+        }
+        let enlarged = try await run(.upscale, small)
+        XCTAssertTrue(enlarged.isDone, "\(enlarged.outcome)")
+        XCTAssertEqual(ImageFiles.pixelSize(of: library.imageURL(enlarged.id)), Upscaling.output(for: CGSize(width: 800, height: 600), budget: false))
+        let refused = try await run(.upscale, large)
+        guard case let .failed(reason) = refused.outcome else { return XCTFail("\(refused.outcome)") }
+        XCTAssertTrue(reason.contains("budget"), reason)
+        options.depthMaxSide = 512
+        let depth = try await run(.depth, small)
+        XCTAssertTrue(depth.isDone, "\(depth.outcome)")
+        XCTAssertEqual(ImageFiles.pixelSize(of: library.imageURL(depth.id)), CGSize(width: 800, height: 600))
+        library.flush()
+    }
+
+    /// Engines that offer `POST /v1/unload` release the resident model without stopping.
+    /// Opt-in against the stand-in engine (`fake_engine.py` offers unload unless `--no-unload`).
+    func testReleasingMemoryUnloadsTheModelAndKeepsTheEngineRunning() async throws {
+        let engine = try await runningTestEngine()
+        guard engine.health?.supportsUnload == true else { throw XCTSkip("this engine has no unload") }
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = Library(store: LibraryStore(root: root))
+        let generator = Generator()
+        var settings = GenerationSettings()
+        settings.steps = 2
+        settings.size = ImageSize(width: 64, height: 64)
+        generator.generate(settings.requests(for: "fox", count: 1), in: nil, library: library, engine: engine)
+        while generator.isBusy { try await Task.sleep(for: .milliseconds(20)) }
+        await engine.refreshHealth()
+        XCTAssertNotNil(engine.health?.resident)
+        XCTAssertTrue(engine.canReleaseMemory)
+        let released = await engine.releaseMemory()
+        XCTAssertTrue(released)
+        XCTAssertEqual(engine.state, .ready)
+        XCTAssertFalse(engine.stoppedToSaveMemory)
+        XCTAssertNil(engine.health?.resident)
+        library.flush()
+    }
+
+    private func png(width: Int, height: Int) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).png")
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.setFillColor(CGColor(red: 0.3, green: 0.5, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(context.makeImage())
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return url
+    }
 }

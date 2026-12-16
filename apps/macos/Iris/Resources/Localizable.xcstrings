@@ -35,23 +35,6 @@
         }
       }
     },
-    "%@   %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@   %@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@   %@"
-          }
-        }
-      }
-    },
     "%@ %lld percent, %@ %lld percent": {
       "extractionState": "manual",
       "localizations": {
@@ -463,23 +446,6 @@
         }
       }
     },
-    "Add Image…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Add Image…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "画像を追加…"
-          }
-        }
-      }
-    },
     "Add an image first": {
       "extractionState": "manual",
       "localizations": {
@@ -509,7 +475,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべての画像"
+            "value": "全ての画像"
           }
         }
       }
@@ -527,23 +493,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "すでに拡大後のサイズ（%@）を超えています。修復処理では%@に縮小した画像を使用します。"
-          }
-        }
-      }
-    },
-    "Animate iris flowers": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Animate iris flowers"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アイリスの花を動かす"
           }
         }
       }
@@ -1036,7 +985,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべて削除"
+            "value": "全て削除"
           }
         }
       }
@@ -1053,7 +1002,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべての画像を削除…"
+            "value": "全ての画像を削除…"
           }
         }
       }
@@ -1087,7 +1036,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべての画像を削除しますか？"
+            "value": "全ての画像を削除しますか？"
           }
         }
       }
@@ -1330,40 +1279,6 @@
         }
       }
     },
-    "Engine": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Engine"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "エンジン"
-          }
-        }
-      }
-    },
-    "Engine %@ is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x; see Settings.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Engine %@ is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x; see Settings."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このアプリはエンジン%@に対応していません。iris-metal 0.3.x、0.5.x、0.6.xまたは0.7.xを使用してください。設定を参照してください。"
-          }
-        }
-      }
-    },
     "Engine Settings…": {
       "extractionState": "manual",
       "localizations": {
@@ -1568,23 +1483,6 @@
         }
       }
     },
-    "Flowers respond to the pointer. They hold still while an image is being made, leaving the GPU to the engine.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Flowers respond to the pointer. They hold still while an image is being made, leaving the GPU to the engine."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "花がポインタに反応します。画像の生成中はGPUをエンジンに譲るため静止します。"
-          }
-        }
-      }
-    },
     "For pipx or another package manager, use the tool that owns the installation. App updates do not update Python packages. Checkpoints and the Hugging Face cache can stay where they are.": {
       "extractionState": "manual",
       "localizations": {
@@ -1597,7 +1495,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "pipxなどのパッケージマネージャーでは、インストールに使ったツールで更新してください。アプリのアップデートではPythonパッケージは更新されません。チェックポイントとHugging Faceキャッシュは移動する必要はありません。"
+            "value": "pipxなどのパッケージマネージャーでインストールした場合は、インストールに使ったツールで更新してください。アプリのアップデートではPythonパッケージは更新されません。チェックポイントとHugging Faceキャッシュは移動する必要はありません。"
           }
         }
       }
@@ -1785,7 +1683,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "別の場所で生成中"
+            "value": "このプロジェクト外で生成中"
           }
         }
       }
@@ -2006,7 +1904,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "数値の入力欄を隠す"
+            "value": "数値入力を隠す"
           }
         }
       }
@@ -2074,24 +1972,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "画像ができました"
-          }
-        }
-      }
-    },
-    "Images": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Images"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "画像"
+            "value": "画像が完成しました"
           }
         }
       }
@@ -2278,7 +2159,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "このライブラリは別のIrisで使用中です。このウインドウでは読み取り専用で表示します。"
+            "value": "このライブラリは別のIrisで使用中です。このウィンドウでは読み取り専用で表示します。"
           }
         }
       }
@@ -2312,7 +2193,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "画像は削除されず、「すべての画像」に残ります。"
+            "value": "画像は削除されず、「全ての画像」に残ります。"
           }
         }
       }
@@ -2533,7 +2414,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "モデルはHugging Faceキャッシュに保存されます。`hf cache rm model/speridlabs/iris-3b`で削除すると、次に必要になったときに再ダウンロードされます。"
+            "value": "モデルはHugging Faceキャッシュに保存されます。`hf cache rm model/speridlabs/iris-3b`で削除すると、次回必要になった時に再ダウンロードされます。"
           }
         }
       }
@@ -2822,7 +2703,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "未報告"
+            "value": "報告なし"
           }
         }
       }
@@ -3145,7 +3026,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "待機列"
+            "value": "順番待ち"
           }
         }
       }
@@ -3507,23 +3388,6 @@
         }
       }
     },
-    "Running": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Running"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "動作中"
-          }
-        }
-      }
-    },
     "Save As…": {
       "extractionState": "manual",
       "localizations": {
@@ -3791,7 +3655,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "数値を入力"
+            "value": "数値入力を表示"
           }
         }
       }
@@ -3843,23 +3707,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "標準"
-          }
-        }
-      }
-    },
-    "Starting": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Starting"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "起動中"
           }
         }
       }
@@ -4595,23 +4442,6 @@
         }
       }
     },
-    "Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x with this app. Quit Iris before changing the engine. Install the chosen release into a new Python environment, then select its bin/iris-metal here. Keep the old environment until the new one works; select the old path again to roll back.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x with this app. Quit Iris before changing the engine. Install the chosen release into a new Python environment, then select its bin/iris-metal here. Keep the old environment until the new one works; select the old path again to roll back."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このアプリにはiris-metal 0.3.x、0.5.x、0.6.xまたは0.7.xを使用してください。エンジンを変更する前にIrisを終了します。新しいPython環境に目的のリリースをインストールし、そのbin/iris-metalをここで選択してください。動作を確認するまで旧環境を残しておくと、以前のパスを再選択して元に戻せます。"
-          }
-        }
-      }
-    },
     "View Release": {
       "extractionState": "manual",
       "localizations": {
@@ -5015,7 +4845,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "オリジナル：ステップ数、プロンプトへの忠実度、ネガティブプロンプトを調整できます。Turbo：蒸留済みチェックポイントを使い、4ステップ固定で画像を生成します。各モデルは初回使用時にダウンロードされます。"
+            "value": "オリジナルではステップ数、プロンプトへの忠実度、ネガティブプロンプトを調整でき、Turboでは蒸留済みチェックポイントを使って4ステップ固定で画像を生成します。各モデルは初回使用時にダウンロードされます。"
           }
         }
       }
@@ -5084,7 +4914,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Iris のエンジンがまだインストールされていません。"
+            "value": "Irisのエンジンがまだインストールされていません。"
           }
         }
       }
@@ -5118,7 +4948,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Python を探す"
+            "value": "Pythonを探す"
           }
         }
       }
@@ -5220,7 +5050,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ の uv を使用します"
+            "value": "%@のuvを使用します"
           }
         }
       }
@@ -5237,7 +5067,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ の Python を使用します"
+            "value": "%@のPythonを使用します"
           }
         }
       }
@@ -5254,7 +5084,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ のチェックアウトからインストールします"
+            "value": "%@のチェックアウトからインストールします"
           }
         }
       }
@@ -5288,7 +5118,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "GitHub Releases から Iris エンジン %@ をダウンロードしています"
+            "value": "GitHub ReleasesからIrisエンジン%@をダウンロードしています"
           }
         }
       }
@@ -5305,7 +5135,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@：チェックサム OK"
+            "value": "%@：チェックサムOK"
           }
         }
       }
@@ -5322,7 +5152,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Python 3.11 以降が必要です。python.org から Python をインストールしてから、もう一度お試しください。"
+            "value": "Python 3.11以降が必要です。python.orgからPythonをインストールしてから、もう一度お試しください。"
           }
         }
       }
@@ -5339,7 +5169,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "GitHub Releases から %@ をダウンロードできませんでした。"
+            "value": "GitHub Releasesから%@をダウンロードできませんでした。"
           }
         }
       }
@@ -5356,7 +5186,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ がリリースのチェックサムと一致しないため、何もインストールしませんでした。"
+            "value": "%@がリリースのチェックサムと一致しないため、何もインストールしませんでした。"
           }
         }
       }
@@ -5373,7 +5203,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ が終了コード %lld で停止しました。詳しくはログを確認してください。"
+            "value": "%@が終了コード%lldで停止しました。詳しくはログを確認してください。"
           }
         }
       }
@@ -5425,23 +5255,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "縦横を入れ替え"
-          }
-        }
-      }
-    },
-    "Native ★": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Native ★"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ネイティブ ★"
           }
         }
       }
@@ -5628,7 +5441,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Iris-3B は約 1 MP で学習されています。大きく離れると細部が失われたり一部が繰り返されたりすることがあり、大きなサイズでは時間もかなりかかります。"
+            "value": "Iris-3Bは約1 MPで学習されています。大きく離れると細部が失われたり一部が繰り返されたりすることがあり、大きなサイズでは時間もかなりかかります。"
           }
         }
       }
@@ -5645,7 +5458,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "1 MP に合わせる"
+            "value": "1 MPに合わせる"
           }
         }
       }
@@ -5713,7 +5526,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ をダウンロード（%@）"
+            "value": "%@をダウンロード（%@）"
           }
         }
       }
@@ -5747,7 +5560,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "縦横比：%@ピクセル。横にドラッグすると比率を変更できます。"
+            "value": "サイズ：%@ピクセル。横にドラッグすると縦横比を変更できます。"
           }
         }
       }
@@ -5798,7 +5611,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ はまだダウンロードされていません（%@）。初めて使うときにも自動でダウンロードされます。"
+            "value": "%@はまだダウンロードされていません（%@）。初回使用時にも自動でダウンロードされます。"
           }
         }
       }
@@ -5849,7 +5662,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ をダウンロード中"
+            "value": "%@をダウンロード中"
           }
         }
       }
@@ -5900,7 +5713,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Iris エンジンをセットアップ"
+            "value": "Irisエンジンをセットアップ"
           }
         }
       }
@@ -5917,7 +5730,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この Mac で見つかったエンジン"
+            "value": "このMacで見つかったエンジン"
           }
         }
       }
@@ -5951,7 +5764,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "iris-3b-metal のチェックアウトがある場合は、フォルダをここにドロップするとその .venv を使用します。"
+            "value": "iris-3b-metalのチェックアウトがある場合は、フォルダをここにドロップするとその.venvを使用します。"
           }
         }
       }
@@ -5985,7 +5798,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "~/Library/Application Support/Iris/Engine に専用の Python 環境を作成し、このアプリに対応するエンジンのリリースをインストールします。ほかの Python 環境は変更しません。"
+            "value": "~/Library/Application Support/Iris/Engineに専用のPython環境を作成し、このアプリに対応するエンジンのリリースをインストールします。他のPython環境は変更しません。"
           }
         }
       }
@@ -6002,7 +5815,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "macOS 用 Python をダウンロード ↗"
+            "value": "macOS用Pythonをダウンロード ↗"
           }
         }
       }
@@ -6070,7 +5883,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "AI 用プロンプトをコピー"
+            "value": "AI用プロンプトをコピー"
           }
         }
       }
@@ -6087,7 +5900,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "AI エージェント用のセットアッププロンプトをコピー"
+            "value": "AIエージェント用のセットアッププロンプトをコピー"
           }
         }
       }
@@ -6104,7 +5917,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Codex や Claude Code などの AI コーディングエージェント向けに、この Mac の情報を含む手順をコピーします。ホームフォルダは ~ と表記されます。"
+            "value": "CodexやClaude CodeなどのAIコーディングエージェント向けに、このMacの情報を含む手順をコピーします。ホームフォルダは「~」と表記されます。"
           }
         }
       }
@@ -6122,40 +5935,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "バリエーション（R）"
-          }
-        }
-      }
-    },
-    "Models & Storage": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Models & Storage"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "モデルとストレージ"
-          }
-        }
-      }
-    },
-    "The Python engine runs separately. Iris never changes your own Python installations; its installer uses a private environment in ~/Library/Application Support/Iris/Engine. Leave the location empty to find the engine automatically.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The Python engine runs separately. Iris never changes your own Python installations; its installer uses a private environment in ~/Library/Application Support/Iris/Engine. Leave the location empty to find the engine automatically."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Python エンジンは別に動作します。Iris がお使いの Python 環境を変更することはありません。インストーラは ~/Library/Application Support/Iris/Engine の専用環境を使います。場所を空欄にすると、エンジンを自動で探します。"
           }
         }
       }
@@ -6190,6 +5969,1162 @@
           "stringUnit": {
             "state": "translated",
             "value": "ダウンロード"
+          }
+        }
+      }
+    },
+    "%@ MP, %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ MP, %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ MP、%2$@"
+          }
+        }
+      }
+    },
+    "%@ MP, %@, recommended": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ MP, %@, recommended"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ MP、%2$@、推奨"
+          }
+        }
+      }
+    },
+    "%@ px": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ px"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ px"
+          }
+        }
+      }
+    },
+    "%@ to download": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ to download"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未ダウンロード（%@）"
+          }
+        }
+      }
+    },
+    "All Settings…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Settings…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全ての設定…"
+          }
+        }
+      }
+    },
+    "Automatic size budget": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic size budget"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動サイズ調整"
+          }
+        }
+      }
+    },
+    "Close Settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close Settings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定を閉じる"
+          }
+        }
+      }
+    },
+    "Close Settings (Esc)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close Settings (Esc)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定を閉じる（Esc）"
+          }
+        }
+      }
+    },
+    "Color correction keeps the result's colors true to the original.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Color correction keeps the result's colors true to the original."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "色補正は、結果の色味を元の画像に忠実に保ちます。"
+          }
+        }
+      }
+    },
+    "Default": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標準"
+          }
+        }
+      }
+    },
+    "Depth Estimation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Depth Estimation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "深度推定"
+          }
+        }
+      }
+    },
+    "Depth model": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Depth model"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "深度モデル"
+          }
+        }
+      }
+    },
+    "Depth resolution": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Depth resolution"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "深度推定の解像度"
+          }
+        }
+      }
+    },
+    "Downloading": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloading"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロード中"
+          }
+        }
+      }
+    },
+    "Edit Canvas…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Canvas…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャンバスを編集…"
+          }
+        }
+      }
+    },
+    "Engine %@ is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x, 0.7.x or 1.x; see Settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engine %@ is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x, 0.7.x or 1.x; see Settings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアプリはエンジン%@に対応していません。iris-metal 0.3.x、0.5.x、0.6.x、0.7.x、1.xのいずれかを使用してください。詳しくは設定を参照してください。"
+          }
+        }
+      }
+    },
+    "Engine & Memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engine & Memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジンとメモリ"
+          }
+        }
+      }
+    },
+    "Engine Setup Guide": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engine Setup Guide"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジンのセットアップガイド"
+          }
+        }
+      }
+    },
+    "Engine sleeping": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Engine sleeping"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジン休止中"
+          }
+        }
+      }
+    },
+    "GPU memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPUメモリ"
+          }
+        }
+      }
+    },
+    "Generation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Generation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成"
+          }
+        }
+      }
+    },
+    "Generation Settings…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Generation Settings…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成の設定…"
+          }
+        }
+      }
+    },
+    "Image Processing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image Processing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画像処理"
+          }
+        }
+      }
+    },
+    "Image Processing Settings…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image Processing Settings…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画像処理の設定…"
+          }
+        }
+      }
+    },
+    "Image model": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image model"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画像生成モデル"
+          }
+        }
+      }
+    },
+    "In memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモリ上のモデル"
+          }
+        }
+      }
+    },
+    "Installing and Updating Iris": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installing and Updating Iris"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Irisのインストールとアップデート"
+          }
+        }
+      }
+    },
+    "Iris Help": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Iris Help"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Irisヘルプ"
+          }
+        }
+      }
+    },
+    "Last seed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last seed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前回のシード"
+          }
+        }
+      }
+    },
+    "Location": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスとポート"
+          }
+        }
+      }
+    },
+    "Memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモリ"
+          }
+        }
+      }
+    },
+    "Model, canvas, sampling and image processing in one place (⌘,)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model, canvas, sampling and image processing in one place (⌘,)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデル、キャンバス、サンプリング、画像処理をまとめて設定（⌘,）"
+          }
+        }
+      }
+    },
+    "Models & Library": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models & Library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルとライブラリ"
+          }
+        }
+      }
+    },
+    "Native": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Native"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ネイティブ"
+          }
+        }
+      }
+    },
+    "Never": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Never"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "しない"
+          }
+        }
+      }
+    },
+    "No budget": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No budget"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイズ調整なし"
+          }
+        }
+      }
+    },
+    "No budget, no color fix": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No budget, no color fix"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイズ調整なし・色補正なし"
+          }
+        }
+      }
+    },
+    "No color fix": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No color fix"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "色補正なし"
+          }
+        }
+      }
+    },
+    "Not downloaded (%@)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not downloaded (%@)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未ダウンロード（%@）"
+          }
+        }
+      }
+    },
+    "Nothing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "なし"
+          }
+        }
+      }
+    },
+    "Options for this action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Options for this action"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この処理のオプション"
+          }
+        }
+      }
+    },
+    "Options, %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Options, %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オプション、%@"
+          }
+        }
+      }
+    },
+    "Pointer-reactive canvas": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pointer-reactive canvas"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ポインタに反応するキャンバス"
+          }
+        }
+      }
+    },
+    "Preferred port": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preferred port"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指定ポート"
+          }
+        }
+      }
+    },
+    "Quit while work is in progress?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit while work is in progress?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "処理中の作業があります。終了しますか？"
+          }
+        }
+      }
+    },
+    "Release GPU Memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release GPU Memory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPUメモリを解放"
+          }
+        }
+      }
+    },
+    "Release when idle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release when idle"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アイドル時に自動解放"
+          }
+        }
+      }
+    },
+    "Releasing unloads the model and frees its unified memory; the next request loads it again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Releasing unloads the model and frees its unified memory; the next request loads it again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解放するとモデルをアンロードし、ユニファイドメモリを空けます。次の処理でモデルを再び読み込みます。"
+          }
+        }
+      }
+    },
+    "Restoration model": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restoration model"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修復モデル"
+          }
+        }
+      }
+    },
+    "Sampling": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sampling"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サンプリング"
+          }
+        }
+      }
+    },
+    "Settings sections": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings sections"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定の項目"
+          }
+        }
+      }
+    },
+    "Show %@ in Finder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show %@ in Finder"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@をFinderに表示"
+          }
+        }
+      }
+    },
+    "Start Now": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Now"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今すぐ起動"
+          }
+        }
+      }
+    },
+    "Stopped to free memory; it starts again with the next request.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stopped to free memory; it starts again with the next request."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモリを解放するため停止しています。次の処理で再び起動します。"
+          }
+        }
+      }
+    },
+    "The Python engine runs as a separate process. Iris never changes your own Python installations; its installer uses a private environment in ~/Library/Application Support/Iris/Engine. Leave the path empty to detect the engine automatically.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Python engine runs as a separate process. Iris never changes your own Python installations; its installer uses a private environment in ~/Library/Application Support/Iris/Engine. Leave the path empty to detect the engine automatically."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pythonエンジンは別プロセスで動作します。Irisがお使いのPython環境を変更することはありません。インストーラは~/Library/Application Support/Iris/Engineの専用環境を使います。パスを空欄にすると、エンジンを自動検出します。"
+          }
+        }
+      }
+    },
+    "The engine installation stops; the current engine stays as it was.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The engine installation stops; the current engine stays as it was."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エンジンのインストールは中止され、現在のエンジンはそのまま残ります。"
+          }
+        }
+      }
+    },
+    "The engine was stopped to free memory. It starts again with your next request.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The engine was stopped to free memory. It starts again with your next request."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモリを解放するためエンジンを停止しました。次の処理で再び起動します。"
+          }
+        }
+      }
+    },
+    "The iris behind the gallery follows the pointer. It holds still while an image is being made, leaving the GPU to the engine.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The iris behind the gallery follows the pointer. It holds still while an image is being made, leaving the GPU to the engine."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ギャラリーの背景のアイリスがポインタに反応します。画像の生成中はGPUをエンジンに譲るため静止します。"
+          }
+        }
+      }
+    },
+    "The long side, in pixels, the depth model looks at. The map comes back at the image's own size. Higher values trace finer edges and take longer; 1024 is the engine's default.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The long side, in pixels, the depth model looks at. The map comes back at the image's own size. Higher values trace finer edges and take longer; 1024 is the engine's default."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "深度モデルが処理する長辺のピクセル数です。深度マップは元の画像と同じサイズで返されます。値を大きくすると細かい輪郭まで捉えますが、時間がかかります。エンジンの既定値は1024です。"
+          }
+        }
+      }
+    },
+    "The model download stops; start it again at any time.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The model download stops; start it again at any time."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルのダウンロードは中止されます。あとから再度ダウンロードできます。"
+          }
+        }
+      }
+    },
+    "This engine cannot unload models, so Iris stops an engine it started and starts it again with the next request. An engine started elsewhere is left running.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This engine cannot unload models, so Iris stops an engine it started and starts it again with the next request. An engine started elsewhere is left running."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このエンジンはモデルをアンロードできないため、Irisが起動したエンジンを停止し、次の処理で再び起動します。他の方法で起動したエンジンはそのまま動作を続けます。"
+          }
+        }
+      }
+    },
+    "This engine does not offer Turbo. Update the engine to use it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This engine does not offer Turbo. Update the engine to use it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このエンジンはTurboに対応していません。使用するにはエンジンを更新してください。"
+          }
+        }
+      }
+    },
+    "Too large to upscale without the size budget: at most %@ pixels, such as 512 × 1024 (this is %@). Turn on the automatic size budget.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too large to upscale without the size budget: at most %@ pixels, such as 512 × 1024 (this is %@). Turn on the automatic size budget."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイズ調整なしで拡大するには大きすぎます。上限は%1$@ピクセル（512 × 1024など）です（この画像は%2$@）。「自動サイズ調整」をオンにしてください。"
+          }
+        }
+      }
+    },
+    "Use iris-metal 0.3.x, 0.5.x, 0.6.x, 0.7.x or 1.x with this app. Quit Iris before changing the engine. Install the chosen release into a new Python environment, then select its bin/iris-metal here. Keep the old environment until the new one works; select the old path again to roll back.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use iris-metal 0.3.x, 0.5.x, 0.6.x, 0.7.x or 1.x with this app. Quit Iris before changing the engine. Install the chosen release into a new Python environment, then select its bin/iris-metal here. Keep the old environment until the new one works; select the old path again to roll back."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアプリではiris-metal 0.3.x、0.5.x、0.6.x、0.7.x、1.xのいずれかを使用してください。エンジンを変更する前にIrisを終了してください。新しいPython環境に目的のリリースをインストールし、そのbin/iris-metalをここで選択します。新しい環境が動作するまで旧環境を残しておけば、以前のパスを再選択して元に戻せます。"
+          }
+        }
+      }
+    },
+    "Wavelet color correction": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wavelet color correction"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ウェーブレット色補正"
+          }
+        }
+      }
+    },
+    "Weights": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weights"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの重み"
+          }
+        }
+      }
+    },
+    "With the budget, a large image is first reduced to at most 512 pixels on the short side and 1024 on the long side, then enlarged 4×.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "With the budget, a large image is first reduced to at most 512 pixels on the short side and 1024 on the long side, then enlarged 4×."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイズ調整がオンの場合、大きな画像は短辺512ピクセル、長辺1024ピクセル以内に縮小してから4倍に拡大します。"
+          }
+        }
+      }
+    },
+    "Without the budget, the image is enlarged 4× as it is. The engine accepts at most %@ pixels (such as 512 × 1024), and large images take much longer.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Without the budget, the image is enlarged 4× as it is. The engine accepts at most %@ pixels (such as 512 × 1024), and large images take much longer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイズ調整がオフの場合、画像をそのまま4倍に拡大します。エンジンが受け付けるのは%@ピクセル（512 × 1024など）までで、大きな画像ほど時間がかかります。"
           }
         }
       }

@@ -4,7 +4,6 @@ import SwiftUI
 /// separators): no brand gradients or glows. Floating surfaces (the composer, notices, hovered
 /// cards) take a soft shadow so they read as above the gallery they float over.
 enum Theme {
-    static let composerRadius: CGFloat = 12
     /// The floating prompt pill.
     static let pillRadius: CGFloat = 20
     static let pillMaxWidth: CGFloat = 760
@@ -29,17 +28,32 @@ extension ShapeStyle where Self == Color {
 }
 
 extension View {
-    /// A translucent floating surface: material, hairline edge and a soft shadow.
-    func floatingSurface(radius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return background(.regularMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-    }
+    /// A translucent floating surface: material, hairline edge and a soft shadow. With Reduce
+    /// Transparency the surface is opaque and its edge firmer.
+    func floatingSurface(radius: CGFloat) -> some View { modifier(FloatingSurface(radius: radius)) }
 
     /// The capsule look of a composer chip, for menus whose label is drawn by SwiftUI.
     func chip(active: Bool = false) -> some View { modifier(ChipLook(active: active, pressed: false)) }
+}
+
+private struct FloatingSurface: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background {
+                if reduceTransparency {
+                    shape.fill(Color(nsColor: .windowBackgroundColor))
+                } else {
+                    shape.fill(.regularMaterial)
+                }
+            }
+            .overlay(shape.strokeBorder(Color.primary.opacity(reduceTransparency ? 0.25 : 0.1), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+            .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+    }
 }
 
 /// A capsule chip button: a hover fill and a springy press.

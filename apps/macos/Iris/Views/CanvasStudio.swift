@@ -21,10 +21,12 @@ struct CanvasStudio: View {
     static let detents: [Detent] = [(9, 16), (2, 3), (3, 4), (4, 5), (1, 1), (5, 4), (4, 3), (3, 2), (16, 9), (21, 9)]
         .map { Detent(w: $0.0, h: $0.1) }
 
+    /// 1 MP is the training resolution; its button carries a star, read aloud as "recommended".
     static let megapixelPresets: [(value: Double, title: String)] = [
-        (0.5, String(localized: "Fast")), (1.0, String(localized: "Native ★")),
+        (0.5, String(localized: "Fast")), (1.0, String(localized: "Native")),
         (1.5, String(localized: "High")), (2.0, String(localized: "Ultra")),
     ]
+    static let recommendedMegapixels = 1.0
     /// Iris-3B's sweet spot around its 1 MP training resolution.
     static let sweetSpot = 0.75...1.4
 
@@ -130,11 +132,20 @@ struct CanvasStudio: View {
                     } label: {
                         VStack(spacing: 0) {
                             Text(String(localized: "\(preset.value.formatted(.number.precision(.fractionLength(1)))) MP")).monospacedDigit()
-                            Text(preset.title).font(.caption2)
+                            HStack(spacing: 2) {
+                                Text(preset.title)
+                                if preset.value == Self.recommendedMegapixels {
+                                    Image(systemName: "star.fill").imageScale(.small)
+                                }
+                            }
+                            .font(.caption2)
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(MegapixelStyle(active: abs(megapixels - preset.value) < 0.05))
+                    .accessibilityLabel(preset.value == Self.recommendedMegapixels
+                        ? String(localized: "\(preset.value.formatted(.number.precision(.fractionLength(1)))) MP, \(preset.title), recommended")
+                        : String(localized: "\(preset.value.formatted(.number.precision(.fractionLength(1)))) MP, \(preset.title)"))
                 }
             }
             Slider(

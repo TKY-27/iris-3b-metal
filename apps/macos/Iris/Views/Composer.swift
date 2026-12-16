@@ -181,15 +181,23 @@ struct Composer: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel(String(localized: "Model, \(workspace.settings.model.title)"))
+        .accessibilityValue(readiness(workspace.settings.model) ?? "")
         .help(String(localized: "Original: adjustable steps, prompt adherence and negative prompt. Turbo: the distilled checkpoint generates images in four fixed steps. Each model downloads when first used."))
     }
 
     private func modelItemTitle(_ model: GenerationModel) -> String {
         let name = model == .turbo ? String(localized: "Turbo · 4 steps") : String(localized: "Original")
+        guard let state = readiness(model) else { return name }
+        return String(localized: "\(name) — \(state)")
+    }
+
+    /// "Ready" or "6 GB to download"; nil when the engine cannot say.
+    private func readiness(_ model: GenerationModel) -> String? {
+        if models.isDownloading(model) { return String(localized: "Downloading") }
         switch models.isReady(model) {
-        case true?: return "\(name)   ● \(String(localized: "Ready"))"
-        case false?: return "\(name)   ↓ \(downloadSize(model))"
-        case nil: return name
+        case true?: return String(localized: "Ready")
+        case false?: return String(localized: "\(downloadSize(model)) to download")
+        case nil: return nil
         }
     }
 
@@ -218,7 +226,6 @@ struct Composer: View {
             title: generator.isBusy ? String(localized: "Stop") : sendTitle,
             action: { generator.isBusy ? generator.cancel(engine: engine) : submit() }
         )
-        .keyboardShortcut(generator.isBusy ? KeyboardShortcut(".", modifiers: .command) : KeyboardShortcut(.return, modifiers: .command))
         .help(generator.isBusy ? String(localized: "Stop the current request and the rest of its batch (⌘.)") : sendHelp)
     }
 
@@ -233,8 +240,7 @@ struct Composer: View {
     }
 
     private var canSend: Bool {
-        workspace.canSubmit && !generator.isBusy && engine.state == .ready && !library.isReadOnly
-            && (workspace.workflow != .create || engine.health?.supports(workspace.settings.model) == true)
+        workspace.canSend(generator: generator, library: library, engine: engine)
     }
 
     private var sendTitle: String {
@@ -246,7 +252,7 @@ struct Composer: View {
     }
 
     private var sendHelp: String {
-        if engine.state != .ready { return String(localized: "The engine is not ready") }
+        if engine.state != .ready, !engine.stoppedToSaveMemory { return String(localized: "The engine is not ready") }
         if workspace.workflow == .create, engine.health?.supports(workspace.settings.model) != true {
             return String(localized: "Update the engine in Settings to use Turbo.")
         }
@@ -261,7 +267,7 @@ struct Composer: View {
     }
 
     private func submit() {
-        workspace.submit(generator: generator, library: library, engine: engine)
+        workspace.send(generator: generator, library: library, engine: engine)
     }
 
     private func chooseImage() {
@@ -304,7 +310,7 @@ private struct SendButton: View {
         .disabled(!isBusy && !enabled)
         .animation(Theme.motion(Theme.arrive, reduce: reduceMotion), value: isBusy)
         .accessibilityLabel(title)
-        .accessibilityValue(isBusy ? fraction.map { "\(Int($0 * 100))%" } ?? "" : "")
+        .accessibilityValue(isBusy ? fraction.map { $0.formatted(.percent.precision(.fractionLength(0)).locale(.iris)) } ?? "" : "")
     }
 }
 
@@ -533,12 +539,15 @@ private struct AttachmentRow: View {
                     .help(String(localized: "Remove Image"))
                     .accessibilityLabel(String(localized: "Remove Image"))
                 }
-                Picker(String(localized: "Action"), selection: $workspace.imageWorkflow) {
-                    ForEach(Workflow.imageWorkflows) { Text($0.title).tag($0) }
+                HStack(spacing: 6) {
+                    Picker(String(localized: "Action"), selection: $workspace.imageWorkflow) {
+                        ForEach(Workflow.imageWorkflows) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    ProcessingOptionsChip()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
             }
             Spacer(minLength: 8)
             Text(explanation)
@@ -555,8 +564,51 @@ private struct AttachmentRow: View {
     private var explanation: String {
         if workspace.imageWorkflow == .depth { return String(localized: "Relative depth: near is bright, not in meters.") }
         guard let size = attachment.pixelSize else { return String(localized: "Repairs blur, noise and compression while enlarging.") }
-        if let refusal = Upscaling.refusal(for: size) { return refusal }
-        return String(localized: "Repairs blur, noise and compression while enlarging: \(size.pixelLabel) → \(Upscaling.output(for: size).pixelLabel).")
+        let budget = workspace.processing.upscaleBudget
+        if let refusal = Upscaling.refusal(for: size, budget: budget) { return refusal }
+        return String(localized: "Repairs blur, noise and compression while enlarging: \(size.pixelLabel) → \(Upscaling.output(for: size, budget: budget).pixelLabel).")
+    }
+}
+
+/// The attached image's options at hand: depth resolution, or the restorer's color correction and
+/// size budget. The full explanations live in Settings › Image Processing.
+private struct ProcessingOptionsChip: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        @Bindable var workspace = workspace
+        Menu {
+            if workspace.imageWorkflow == .depth {
+                Picker(String(localized: "Depth resolution"), selection: $workspace.processing.depthMaxSide) {
+                    ForEach(ProcessingOptions.depthSides, id: \.self) { Text(String(localized: "\(String($0)) px")).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } else {
+                Toggle(String(localized: "Wavelet color correction"), isOn: $workspace.processing.colorFix)
+                Toggle(String(localized: "Automatic size budget"), isOn: $workspace.processing.upscaleBudget)
+            }
+            Divider()
+            Button(String(localized: "Image Processing Settings…")) { workspace.openControls(.processing) }
+        } label: {
+            Label(title, systemImage: "slider.horizontal.3").chip()
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(String(localized: "Options for this action"))
+        .accessibilityLabel(String(localized: "Options, \(title)"))
+    }
+
+    private var title: String {
+        if workspace.imageWorkflow == .depth { return String(localized: "\(String(workspace.processing.depthMaxSide)) px") }
+        let options = workspace.processing
+        switch (options.upscaleBudget, options.colorFix) {
+        case (true, true): return String(localized: "Default")
+        case (false, true): return String(localized: "No budget")
+        case (true, false): return String(localized: "No color fix")
+        case (false, false): return String(localized: "No budget, no color fix")
+        }
     }
 }
 

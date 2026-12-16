@@ -7,8 +7,13 @@ out of public issues. Fixes are best effort for `main` and the latest release.
 ## Local use
 
 - Keep `iris-metal serve` on loopback (default `127.0.0.1:8765`). It has no
-  authentication. Other local processes can submit jobs and access results.
+  authentication. Other local processes can submit jobs, access results and, on
+  engines that offer `POST /v1/unload`, release the loaded model.
   Network exposure is unsupported.
+- The macOS app accepts engines 0.3.x, 0.5.x, 0.6.x, 0.7.x and 1.x that report HTTP
+  API v1. It passes `IRIS_PARENT_PID` to engines it launches, so engines from 1.0 do
+  not outlive the app. The in-app installer verifies release files against
+  `SHA256SUMS` and replaces its environment only after the new one passes a check.
 - Treat images and logs as private. Generated PNGs may include prompts and settings.
   The macOS app stores its library in `~/Library/Application Support/Iris`.
 - [Verify release checksums](docs/macos-updates.md) before first launch. The v0.6.1

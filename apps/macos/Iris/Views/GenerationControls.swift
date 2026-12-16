@@ -5,8 +5,11 @@ import SwiftUI
 /// numbers one `>` away, then the seed and negative prompt.
 struct GenerationControls: View {
     @Environment(Workspace.self) private var workspace
+    /// Inside the Settings panel rather than the composer's popover.
+    var embedded = false
     @State private var showsExactSteps = false
     @State private var showsExactGuidance = false
+    @State private var copiedSeed = false
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -38,7 +41,7 @@ struct GenerationControls: View {
                     Text(String(localized: "\(AdherencePreset.balanced.cfgScale.formatted()) is the checkpoint's default."))
                 }
                 Divider()
-            } else {
+            } else if !embedded {  // the panel explains Turbo under its model picker
                 VStack(alignment: .leading, spacing: 6) {
                     Text(String(localized: "Turbo")).fontWeight(.semibold)
                     Text(String(localized: "The distilled Iris-3B checkpoint: four fixed steps with guidance built in, so quality, prompt adherence and the negative prompt are not adjustable. Each model downloads when first used, and switching models takes a moment."))
@@ -49,14 +52,7 @@ struct GenerationControls: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 Toggle(String(localized: "New seed for every image"), isOn: $workspace.settings.randomizeSeed)
-                if !workspace.settings.randomizeSeed {
-                    LabeledContent(String(localized: "Seed")) {
-                        TextField(String(localized: "Seed"), value: $workspace.settings.seed, format: .number.grouping(.never))
-                            .labelsHidden()
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 110)
-                    }
-                }
+                seedRow
                 if workspace.settings.model == .original {
                     TextField(String(localized: "Avoid"), text: $workspace.settings.negativePrompt, prompt: Text(String(localized: "Things to avoid (negative prompt)")), axis: .vertical)
                         .lineLimit(1...3)
@@ -64,13 +60,57 @@ struct GenerationControls: View {
                 }
             }
             HStack {
+                if !embedded {
+                    Button(String(localized: "All Settings…")) { workspace.openControls(.generation) }
+                        .help(String(localized: "Model, canvas, sampling and image processing in one place (⌘,)"))
+                }
                 Spacer()
                 Button(String(localized: "Restore Defaults")) { workspace.settings.restoreDefaults() }
                     .disabled(workspace.settings.hasDefaultTuning)
             }
         }
-        .padding(16)
-        .frame(width: 320)
+        .padding(embedded ? 0 : 16)
+        .frame(width: embedded ? nil : 320)
+    }
+
+    /// The pinned seed to edit, or the last drawn one, each with a copy button. Hidden while a
+    /// random seed has not been drawn yet.
+    @ViewBuilder private var seedRow: some View {
+        @Bindable var workspace = workspace
+        if !workspace.settings.randomizeSeed || workspace.settings.seed != 0 {
+            LabeledContent(workspace.settings.randomizeSeed ? String(localized: "Last seed") : String(localized: "Seed")) {
+                HStack(spacing: 4) {
+                    if workspace.settings.randomizeSeed {
+                        Text(verbatim: String(workspace.settings.seed))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField(String(localized: "Seed"), value: $workspace.settings.seed, format: .number.grouping(.never))
+                            .labelsHidden()
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 110)
+                    }
+                    Button(action: copySeed) {
+                        Image(systemName: copiedSeed ? "checkmark" : "doc.on.doc")
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(.borderless)
+                    .help(String(localized: "Copy Seed"))
+                    .accessibilityLabel(copiedSeed ? String(localized: "Copied") : String(localized: "Copy Seed"))
+                }
+            }
+            .task(id: copiedSeed) {
+                guard copiedSeed else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                copiedSeed = false
+            }
+        }
+    }
+
+    private func copySeed() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(String(workspace.settings.seed), forType: .string)
+        copiedSeed = true
     }
 }
 

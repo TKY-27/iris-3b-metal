@@ -327,10 +327,9 @@ struct EntrySizes: Equatable {
     @MainActor static func load(_ entry: Entry, library: Library) async -> EntrySizes {
         guard entry.request == nil else { return EntrySizes() }  // its request has the size
         let (input, output) = (library.inputURL(entry.id), library.imageURL(entry.id))
-        let done = entry.isDone
-        return await Task.detached(priority: .utility) {
-            EntrySizes(input: ImageFiles.pixelSize(of: input), output: done ? ImageFiles.pixelSize(of: output) : nil)
-        }.value
+        let measuredInput = await Task.detached(priority: .utility) { ImageFiles.pixelSize(of: input) }.value
+        // the result's size is remembered, which also offers upscaling it again
+        return EntrySizes(input: measuredInput, output: entry.isDone ? await ImageFiles.measure(output) : nil)
     }
 }
 

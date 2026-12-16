@@ -87,30 +87,33 @@ final class EngineInstaller {
         }
 
         step = .fetch
+        let downloads = FileManager.default.temporaryDirectory.appending(path: "IrisEngineInstall-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: downloads) }
         let packages: [String]
         if let checkout = Self.localCheckout(of: Bundle.main.bundleURL) {
             append(String(localized: "Installing from the checkout at \(Self.tilde(checkout.path, home: home))"))
             packages = ["-e", checkout.path]
         } else {
-            let files = try await fetchRelease(version: version)
+            let files = try await fetchRelease(version: version, into: downloads)
             packages = ["-c", files.constraints.path, files.wheel.path]
         }
         try Task.checkCancellation()
 
+        // Build beside the working environment and swap only after the new one passes its check,
+        // so a failed or cancelled install never costs a working engine.
         step = .createEnvironment
         let target = EngineController.managedEngine(home: home)
-        if FileManager.default.fileExists(atPath: target.path) {
-            // a venv cannot move, so a broken one is replaced; the Trash keeps it
-            try FileManager.default.trashItem(at: target, resultingItemURL: nil)
-            append(String(localized: "Moved the previous environment to the Trash."))
-        }
+        let staging = Self.stagingFolder(for: target)
+        try? FileManager.default.removeItem(at: staging)  // left by an interrupted install
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let python = target.appending(path: "bin/python")
+        var swapped = false
+        defer { if !swapped { try? FileManager.default.removeItem(at: staging) } }
+        let python = staging.appending(path: "bin/python")
         switch toolchain {
         case let .uv(uv):
-            try await execute(uv, ["venv", "--python", ">=3.11", target.path])
+            try await execute(uv, ["venv", "--python", ">=3.11", staging.path])
         case let .python(interpreter):
-            try await execute(interpreter, ["-m", "venv", target.path])
+            try await execute(interpreter, ["-m", "venv", staging.path])
         }
 
         step = .install
@@ -122,6 +125,14 @@ final class EngineInstaller {
         }
 
         step = .verify
+        try await execute(staging.appending(path: "bin/iris-metal"), ["--help"], quiet: true)
+        try Task.checkCancellation()
+        let replacing = FileManager.default.fileExists(atPath: target.path)
+        try Self.swap(staging, into: target)
+        swapped = true
+        if replacing {
+            append(String(localized: "Moved the previous environment to the Trash."))
+        }
         let executable = target.appending(path: "bin/iris-metal")
         try await execute(executable, ["--help"], quiet: true)
 
@@ -129,14 +140,52 @@ final class EngineInstaller {
         await engine.use(executable)
     }
 
+    /// Where a new environment is built before it replaces `target`.
+    nonisolated static func stagingFolder(for target: URL) -> URL {
+        target.deletingLastPathComponent().appending(path: target.lastPathComponent + ".installing", directoryHint: .isDirectory)
+    }
+
+    /// Moves a verified environment from `staging` to `target`, sending the old one to the Trash,
+    /// and points the console scripts' interpreter lines at the new place: a venv records its
+    /// absolute path in them.
+    nonisolated static func swap(_ staging: URL, into target: URL, fileManager: FileManager = .default) throws {
+        var trashed: NSURL?
+        if fileManager.fileExists(atPath: target.path) {
+            try fileManager.trashItem(at: target, resultingItemURL: &trashed)
+        }
+        do {
+            try fileManager.moveItem(at: staging, to: target)
+        } catch {
+            // put the working environment back before reporting the failure
+            if let trashed = trashed as URL? { try? fileManager.moveItem(at: trashed, to: target) }
+            throw error
+        }
+        try rewriteInterpreterLines(in: target.appending(path: "bin"), from: staging.path, to: target.path, fileManager: fileManager)
+    }
+
+    /// Replaces `old` with `new` at the start of every script's `#!` line in `bin`.
+    nonisolated static func rewriteInterpreterLines(in bin: URL, from old: String, to new: String, fileManager: FileManager = .default) throws {
+        let prefix = Data("#!\(old)/".utf8)
+        for file in try fileManager.contentsOfDirectory(at: bin, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey]) {
+            let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+            guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
+            let data = try Data(contentsOf: file)
+            guard data.starts(with: prefix) else { continue }
+            let attributes = try fileManager.attributesOfItem(atPath: file.path)
+            try (Data("#!\(new)/".utf8) + data.dropFirst(prefix.count)).write(to: file, options: .atomic)
+            if let permissions = attributes[.posixPermissions] {
+                try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
+            }
+        }
+    }
+
     // MARK: - Release files
 
     /// Downloads this version's wheel and constraints and checks both against SHA256SUMS.
-    private func fetchRelease(version: String) async throws -> (wheel: URL, constraints: URL) {
+    private func fetchRelease(version: String, into folder: URL) async throws -> (wheel: URL, constraints: URL) {
         guard ReleaseVersion(version) != nil else { throw InstallError.noRelease(version) }
         let base = URL(string: "https://github.com/TKY-27/iris-3b-metal/releases/download/v\(version)/")!
         let names = Self.releaseFiles(version: version)
-        let folder = FileManager.default.temporaryDirectory.appending(path: "IrisEngineInstall-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         append(String(localized: "Downloading Iris engine \(version) from GitHub Releases"))
         let sums = try await download(base.appending(path: "SHA256SUMS"), to: folder)

@@ -85,6 +85,28 @@ final class Workspace {
     var settings: GenerationSettings {
         didSet { settings.save(to: defaults) }
     }
+    /// Depth resolution and upscaling choices.
+    var processing: ProcessingOptions {
+        didSet { processing.save(to: defaults) }
+    }
+    /// The in-window Settings and Controls panel, and the section it shows.
+    var showsControls = false
+    var controlsSection = ControlsSection.generation
+
+    /// Whether the inspector shows, as the window last reported it; menus read it for their titles.
+    var showsDetails = true
+    private(set) var detailsToggleRequests = 0
+
+    /// Asks the window to show or hide the inspector (View › Show Details, ⌘I).
+    func toggleDetails() {
+        detailsToggleRequests += 1
+    }
+
+    /// Opens the Settings and Controls panel, at `section` when given.
+    func openControls(_ section: ControlsSection? = nil) {
+        if let section { controlsSection = section }
+        showsControls = true
+    }
 
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -92,6 +114,7 @@ final class Workspace {
         self.defaults = defaults
         showsGallery = defaults.object(forKey: Self.galleryVisibilityKey) as? Bool ?? true
         settings = GenerationSettings.load(from: defaults)
+        processing = ProcessingOptions.load(from: defaults)
     }
 
     /// Destination project for new images.
@@ -103,8 +126,13 @@ final class Workspace {
     var workflow: Workflow { attachment == nil ? .create : imageWorkflow }
 
     func attach(_ url: URL) {
-        // reads only the file's header
-        attachment = Attachment(url: url, name: url.lastPathComponent, pixelSize: ImageFiles.pixelSize(of: url))
+        let attachment = Attachment(url: url, name: url.lastPathComponent)
+        self.attachment = attachment
+        // the header is read off the main thread; a newer attachment wins
+        Task {
+            let size = await Task.detached(priority: .userInitiated) { ImageFiles.pixelSize(of: url) }.value
+            if self.attachment?.id == attachment.id { self.attachment?.pixelSize = size }
+        }
     }
 
     func focusPrompt() {
@@ -156,7 +184,26 @@ final class Workspace {
         switch workflow {
         case .create: !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .depth: attachment != nil
-        case .upscale: attachment.map { $0.pixelSize.map { Upscaling.refusal(for: $0) == nil } ?? true } ?? false
+        case .upscale: attachment.map { $0.pixelSize.map { Upscaling.refusal(for: $0, budget: processing.upscaleBudget) == nil } ?? true } ?? false
+        }
+    }
+
+    /// Whether the prompt bar can send now. An engine stopped to free memory counts: sending starts it.
+    func canSend(generator: Generator, library: Library, engine: EngineController) -> Bool {
+        guard canSubmit, !generator.isBusy, !library.isReadOnly else { return false }
+        if engine.state == .stopped, engine.stoppedToSaveMemory { return true }
+        return engine.state == .ready && (workflow != .create || engine.health?.supports(settings.model) == true)
+    }
+
+    /// Sends the prompt bar's request, first starting an engine that was stopped to free memory.
+    func send(generator: Generator, library: Library, engine: EngineController) {
+        guard engine.state == .stopped, engine.stoppedToSaveMemory else {
+            submit(generator: generator, library: library, engine: engine)
+            return
+        }
+        Task {
+            await engine.start()
+            submit(generator: generator, library: library, engine: engine)
         }
     }
 
@@ -172,10 +219,37 @@ final class Workspace {
             guard let attachment else { return }
             let started = generator.process(
                 workflow, image: attachment.url, named: attachment.name, in: nil,
-                project: project, library: library, engine: engine
+                project: project, options: processing, library: library, engine: engine
             )
             if started != nil { self.attachment = nil }
         }
         selectStarted(generator.active?.entry, library: library)
+    }
+}
+
+/// The pages of the Settings and Controls panel.
+enum ControlsSection: String, CaseIterable, Identifiable {
+    case generation, processing, engine, models, general
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .generation: String(localized: "Generation")
+        case .processing: String(localized: "Image Processing")
+        case .engine: String(localized: "Engine & Memory")
+        case .models: String(localized: "Models & Library")
+        case .general: String(localized: "General")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .generation: "slider.horizontal.3"
+        case .processing: "wand.and.rays"
+        case .engine: "cpu"
+        case .models: "internaldrive"
+        case .general: "gearshape"
+        }
     }
 }

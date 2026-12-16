@@ -81,9 +81,8 @@ final class ModelManager {
     }
 
     private(set) var catalog: ModelCatalog?
-    /// The engine has no `/v1/models`; `cached` lists what is on disk instead.
+    /// The engine has no `/v1/models`; Settings lists the Hugging Face cache on disk instead.
     private(set) var isLegacy = false
-    private(set) var cached: [ModelCache] = []
     private(set) var download: Download?
     /// Why the last download did not finish; nil after success or a new start.
     var problem: String?
@@ -102,6 +101,20 @@ final class ModelManager {
         download.map { $0.models.contains(model.catalogID) } ?? false
     }
 
+    /// The model's files in the Hugging Face cache: its pinned snapshot when present, otherwise
+    /// the repository folder; nil when neither is on disk.
+    nonisolated static func folder(
+        for model: ModelInfo, cacheDir: String?, home: String = NSHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment, fileManager: FileManager = .default
+    ) -> URL? {
+        guard let repo = model.repo else { return nil }
+        let hub = cacheDir.map { URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath, isDirectory: true) }
+            ?? ModelCache.hubCache(environment: environment.merging(["HOME": home]) { old, _ in old })
+        let repository = hub.appending(path: "models--" + repo.replacingOccurrences(of: "/", with: "--"), directoryHint: .isDirectory)
+        let snapshot = model.revision.map { repository.appending(path: "snapshots/\($0)", directoryHint: .isDirectory) }
+        return [snapshot, repository].compactMap { $0 }.first { fileManager.fileExists(atPath: $0.path) }
+    }
+
     func refresh(client: EngineClient) async {
         do {
             catalog = try await client.models()
@@ -109,7 +122,6 @@ final class ModelManager {
         } catch let EngineError.rejected(status, _) where status == 404 {
             catalog = nil
             isLegacy = true
-            cached = await ModelCache.scan()
         } catch {
             // the engine is gone or busy; keep what was known
         }

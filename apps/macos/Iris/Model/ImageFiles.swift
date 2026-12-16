@@ -52,6 +52,23 @@ enum ImageFiles {
         return image
     }
 
+    private static let measured = OSAllocatedUnfairLock(initialState: [URL: CGSize]())
+
+    /// The size `measure(_:)` found for a finished result, without touching the disk; results
+    /// are written once, so the answer does not go stale.
+    static func measuredSize(of url: URL) -> CGSize? {
+        measured.withLock { $0[url] }
+    }
+
+    /// Reads a result's size off the main thread and remembers it for `measuredSize(of:)`.
+    @discardableResult
+    static func measure(_ url: URL) async -> CGSize? {
+        if let known = measuredSize(of: url) { return known }
+        let size = await Task.detached(priority: .utility) { pixelSize(of: url) }.value
+        if let size { measured.withLock { $0[url] = size } }
+        return size
+    }
+
     /// Pixel size as shown, after any EXIF rotation, without decoding the image.
     static func pixelSize(of url: URL) -> CGSize? {
         guard

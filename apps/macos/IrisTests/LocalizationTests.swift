@@ -60,13 +60,18 @@ final class LocalizationTests: XCTestCase {
     }
 
     func testCompatibilityIsBoundedToSupportedEngineVersions() {
-        for version in ["0.3.0", "0.3.9", "0.5.0", "0.5.7", "0.6.0", "0.6.9", "0.7.0", "0.7.9"] {
-            XCTAssertNil(EngineHealth(resident: nil, queued: 0, engineVersion: version, apiVersion: 1).compatibilityIssue)
+        let supported = ["0.3.0", "0.3.9", "0.5.0", "0.5.7", "0.6.0", "0.6.9", "0.7.0", "0.7.9",
+                         "1.0.0", "1.0.0rc1", "1.0.0.dev4+g9f1c2ab", "1.4.2", "0+unknown"]
+        for version in supported {
+            XCTAssertNil(EngineHealth(resident: nil, queued: 0, engineVersion: version, apiVersion: 1).compatibilityIssue, version)
         }
-        for version in ["0.4.0", "0.8.0", "1.0.0"] {
-            XCTAssertNotNil(EngineHealth(resident: nil, queued: 0, engineVersion: version, apiVersion: 1).compatibilityIssue)
+        for version in ["0.4.0", "0.8.0", "2.0.0", "garbage"] {
+            XCTAssertNotNil(EngineHealth(resident: nil, queued: 0, engineVersion: version, apiVersion: 1).compatibilityIssue, version)
         }
         XCTAssertNotNil(EngineHealth(resident: nil, queued: 0, engineVersion: "0.5.0", apiVersion: 2).compatibilityIssue)
+        XCTAssertNotNil(EngineHealth(resident: nil, queued: 0, engineVersion: "1.0.0", apiVersion: 2).compatibilityIssue)
+        // a source install is trusted only when it says it speaks API 1
+        XCTAssertNotNil(EngineHealth(resident: nil, queued: 0, engineVersion: "0+unknown", apiVersion: nil).compatibilityIssue)
     }
 
     func testEnglishFallbackAndDiagnosticPreservation() throws {

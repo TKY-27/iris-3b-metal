@@ -52,7 +52,7 @@ struct UpdateView: View {
             }
             Divider()
             HStack {
-                SettingsLink { Text("Settings…") }
+                OpenControlsButton(section: .general)
                 Spacer()
                 CheckForUpdatesButton()
             }

@@ -124,6 +124,68 @@ final class ComposerModelTests: XCTestCase {
         XCTAssertNotNil(Upscaling.refusal(for: CGSize(width: 2000, height: 400)))  // 5:1
     }
 
+    /// Without the size budget the restorer enlarges the input as it is, and the engine takes
+    /// at most 512 × 1024 pixels (`MAX_UNBUDGETED_UPSCALE_PIXELS`).
+    func testUpscalingWithoutTheBudgetEnlargesAsIsUpToTheEnginesLimit() {
+        let photo = CGSize(width: 800, height: 600)
+        XCTAssertEqual(Upscaling.output(for: photo, budget: false), CGSize(width: 3200, height: 2400))
+        XCTAssertEqual(Upscaling.output(for: photo), CGSize(width: 2732, height: 2048))
+        XCTAssertNil(Upscaling.refusal(for: CGSize(width: 512, height: 1024), budget: false))
+        XCTAssertNotNil(Upscaling.refusal(for: CGSize(width: 1024, height: 1024), budget: false))
+        XCTAssertNil(Upscaling.refusal(for: CGSize(width: 1024, height: 1024), budget: true))
+        XCTAssertNotNil(Upscaling.refusal(for: CGSize(width: 2000, height: 400), budget: false))  // 5:1 either way
+    }
+
+    func testProcessingOptionsBecomeTheEnginesQueryAndPersist() throws {
+        var options = ProcessingOptions()
+        XCTAssertEqual(options.queryItems(for: .depth), [URLQueryItem(name: "max_side", value: "1024")])
+        XCTAssertEqual(options.queryItems(for: .upscale), [
+            URLQueryItem(name: "budget", value: "1"), URLQueryItem(name: "color_fix", value: "1"),
+        ])
+        XCTAssertEqual(options.queryItems(for: .create), [])
+        options.depthMaxSide = 4096  // beyond `MAX_DEPTH_SIDE`
+        options.upscaleBudget = false
+        options.colorFix = false
+        XCTAssertEqual(options.queryItems(for: .depth), [URLQueryItem(name: "max_side", value: "2048")])
+        XCTAssertEqual(options.queryItems(for: .upscale), [
+            URLQueryItem(name: "budget", value: "0"), URLQueryItem(name: "color_fix", value: "0"),
+        ])
+
+        let defaults = try scratchDefaults()
+        let workspace = Workspace(defaults: defaults)
+        XCTAssertEqual(workspace.processing, ProcessingOptions())
+        workspace.processing.depthMaxSide = 1536
+        workspace.processing.colorFix = false
+        XCTAssertEqual(Workspace(defaults: defaults).processing.depthMaxSide, 1536)
+        XCTAssertFalse(Workspace(defaults: defaults).processing.colorFix)
+    }
+
+    /// The composer refuses what the engine would: a 1 MP image cannot go without the budget.
+    func testTheSizeBudgetDecidesWhetherAnAttachmentCanBeUpscaled() throws {
+        let workspace = Workspace(defaults: try scratchDefaults())
+        workspace.attachment = Workspace.Attachment(
+            url: URL(fileURLWithPath: "/tmp/square.png"), name: "square.png", pixelSize: CGSize(width: 1024, height: 1024)
+        )
+        XCTAssertTrue(workspace.canSubmit)
+        workspace.processing.upscaleBudget = false
+        XCTAssertFalse(workspace.canSubmit)
+        workspace.imageWorkflow = .depth
+        XCTAssertTrue(workspace.canSubmit)
+    }
+
+    func testControlsOpenAtTheRequestedSection() throws {
+        let workspace = Workspace(defaults: try scratchDefaults())
+        XCTAssertFalse(workspace.showsControls)
+        workspace.openControls(.engine)
+        XCTAssertTrue(workspace.showsControls)
+        XCTAssertEqual(workspace.controlsSection, .engine)
+        workspace.showsControls = false
+        workspace.openControls()
+        XCTAssertEqual(workspace.controlsSection, .engine, "reopening keeps the last page")
+        workspace.toggleDetails()
+        XCTAssertEqual(workspace.detailsToggleRequests, 1)
+    }
+
     func testFileNamesSayWhatWasDoneOnce() {
         let created = Entry(workflow: .create, request: GenerationRequest(
             prompt: "A red fox in the snow", width: 1024, height: 1024, steps: 20, cfgScale: 3, seed: 1, negativePrompt: ""

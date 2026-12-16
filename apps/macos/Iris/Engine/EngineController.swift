@@ -61,16 +61,18 @@ final class EngineController {
     private var connectionID: UUID?
     private var stopping = false
     private(set) var isRestarting = false
+    /// The engine Iris launched was stopped to free memory and starts again with the next request.
+    private(set) var stoppedToSaveMemory = false
 
     /// The virtual environment the in-app installer creates.
-    static func managedEngine(home: String = NSHomeDirectory()) -> URL {
+    nonisolated static func managedEngine(home: String = NSHomeDirectory()) -> URL {
         URL(fileURLWithPath: home).appending(path: "Library/Application Support/Iris/Engine", directoryHint: .isDirectory)
     }
 
     /// Where `iris-metal` is looked for when no location is set, best first: the app's own
     /// environment, release environments newest first (`~/.local/share/iris-engine-0.6.1`),
     /// package managers, then development checkouts.
-    static func candidatePaths(home: String = NSHomeDirectory(), fileManager: FileManager = .default) -> [String] {
+    nonisolated static func candidatePaths(home: String = NSHomeDirectory(), fileManager: FileManager = .default) -> [String] {
         func children(of directory: String) -> [String] {
             ((try? fileManager.contentsOfDirectory(atPath: directory)) ?? []).sorted()
         }
@@ -98,7 +100,7 @@ final class EngineController {
     }
 
     /// Every installed `iris-metal` found in the usual places, best first.
-    static func discoveredExecutables(home: String = NSHomeDirectory(), fileManager: FileManager = .default) -> [URL] {
+    nonisolated static func discoveredExecutables(home: String = NSHomeDirectory(), fileManager: FileManager = .default) -> [URL] {
         var seen = Set<String>()
         return candidatePaths(home: home, fileManager: fileManager)
             .filter { fileManager.isExecutableFile(atPath: $0) }
@@ -109,15 +111,20 @@ final class EngineController {
     /// The location set in Settings, or the best one found. A set location that stopped working
     /// is not silently replaced; Setup offers the ones found instead.
     func resolvedExecutable() -> URL? {
-        guard !executablePath.isEmpty else { return Self.discoveredExecutables().first }
-        let url = URL(fileURLWithPath: NSString(string: executablePath).expandingTildeInPath)
+        Self.resolve(path: executablePath)
+    }
+
+    /// `path`, when it names an executable, or the best engine found when it is empty. Scans the disk.
+    nonisolated static func resolve(path: String) -> URL? {
+        guard !path.isEmpty else { return discoveredExecutables().first }
+        let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
         return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
     }
 
-    /// Uses `executable` from now on and connects to it.
+    /// Uses `executable` from now on and launches it, even when another engine answers on the port.
     func use(_ executable: URL) async {
         executablePath = executable.path
-        await restart()
+        await restart(launching: true)
     }
 
     /// Looks again for an engine set up outside the app (or by an AI agent) while Iris was in
@@ -125,7 +132,8 @@ final class EngineController {
     func reprobeIfOffline() async {
         switch state {
         case .failed, .stopped:
-            guard !isRestarting else { return }
+            // an engine stopped to free memory waits for the next request
+            guard !isRestarting, !stoppedToSaveMemory else { return }
             if let health = try? await probeHealth(), health.compatibilityIssue == nil {
                 guard state != .ready, state != .starting, !isRestarting else { return }
                 accept(health)
@@ -144,19 +152,22 @@ final class EngineController {
 
     func start() async {
         guard state != .starting, state != .ready, !isRestarting else { return }
+        stoppedToSaveMemory = false
         crashedExecutablePath = nil
         await connect()
     }
 
-    /// Attaches to a running server or launches one. `.starting` is set before the
-    /// first await, so a second call cannot launch a second engine meanwhile.
-    private func connect() async {
+    /// Attaches to a running server or launches one; `launching` skips attaching, so the chosen
+    /// executable runs (on a free port when another process holds the configured one).
+    /// `.starting` is set before the first await, so a second call cannot launch a second engine meanwhile.
+    private func connect(launching: Bool = false) async {
         let id = UUID()
         connectionID = id
         state = .starting
         health = nil
+        stoppedToSaveMemory = false
         guard !Task.isCancelled else { stop(); return }
-        if let health = try? await probeHealth() {
+        if !launching, let health = try? await probeHealth() {
             guard connectionID == id, state == .starting else { return }
             guard !Task.isCancelled else { stop(); return }
             accept(health)
@@ -177,7 +188,7 @@ final class EngineController {
                 : String(localized: "The engine set in Settings was not found: \(executablePath)"))
             return
         }
-        launch(executable)
+        launch(executable, avoidingBusyPort: launching)
         guard !Task.isCancelled else { stop(); return }
         await waitUntilReady(id: id)
     }
@@ -202,9 +213,10 @@ final class EngineController {
         health = nil
     }
 
-    /// Stops a launched engine and waits for it to exit, so the new one can
-    /// bind the port and the old one cannot answer the first health check.
-    func restart(grace: Duration = .seconds(10)) async {
+    /// Stops a launched engine and waits for it to exit, so the new one can bind the port and
+    /// the old one cannot answer the first health check. `launching` starts the set executable
+    /// rather than attaching to whatever answers on the port.
+    func restart(grace: Duration = .seconds(10), launching: Bool = false) async {
         guard !isRestarting else { return }
         isRestarting = true
         crashedExecutablePath = nil
@@ -224,7 +236,7 @@ final class EngineController {
             }
         }
         guard connectionID == id, state == .starting else { return }
-        await connect()
+        await connect(launching: launching)
     }
 
     /// False if superseded or cancelled meanwhile.
@@ -250,12 +262,13 @@ final class EngineController {
         return true
     }
 
-    private func launch(_ executable: URL) {
+    private func launch(_ executable: URL, avoidingBusyPort: Bool = false) {
         state = .starting
         logTail = []
         stopping = false
         launchedExecutablePath = executable.resolvingSymlinksInPath().path
-        if defaults.object(forKey: "enginePort") == nil, healthCheck == nil, !Self.canBindLoopback(port: port) {
+        let portIsFlexible = avoidingBusyPort || defaults.object(forKey: "enginePort") == nil
+        if portIsFlexible, healthCheck == nil, !Self.canBindLoopback(port: port) {
             activePort = Self.findFreeLoopbackPort()
         } else {
             activePort = nil
@@ -265,6 +278,7 @@ final class EngineController {
         let process = Process()
         process.executableURL = invocation.executable
         process.arguments = invocation.arguments
+        process.environment = Self.launchEnvironment()
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
@@ -288,6 +302,62 @@ final class EngineController {
         } catch {
             state = .failed(String(localized: "Could not start \(executable.path): \(error.localizedDescription)"))
         }
+    }
+
+    /// The app's environment plus `IRIS_PARENT_PID`: engines from 1.0 exit when Iris is gone,
+    /// even after a crash or Force Quit; earlier engines ignore it.
+    nonisolated static func launchEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment, pid: Int32 = getpid()
+    ) -> [String: String] {
+        base.merging(["IRIS_PARENT_PID": String(pid)]) { _, new in new }
+    }
+
+    // MARK: - Memory
+
+    /// Whether `releaseMemory()` can do anything now.
+    var canReleaseMemory: Bool {
+        state == .ready && (health?.supportsUnload == true || process != nil)
+    }
+
+    /// Frees the unified memory the resident model holds: `POST /v1/unload` on engines that offer
+    /// it; otherwise an engine Iris launched is stopped, and starts again with the next request.
+    /// An engine started elsewhere without unload is left alone.
+    @discardableResult
+    func releaseMemory() async -> Bool {
+        guard state == .ready else { return false }
+        if health?.supportsUnload == true {
+            do {
+                try await client.unload()
+            } catch {
+                return false
+            }
+            await refreshHealth()
+            return true
+        }
+        guard process != nil else { return false }
+        stop()
+        stoppedToSaveMemory = true
+        return true
+    }
+
+    /// Asks a ready engine for its health again, e.g. what is resident after a request.
+    func refreshHealth() async {
+        guard state == .ready, let health = try? await probeHealth(), state == .ready else { return }
+        accept(health)
+    }
+
+    /// After sleep the engine may have been killed or the port taken; check before the next request.
+    func verifyAfterWake() async {
+        guard state == .ready else {
+            await reprobeIfOffline()
+            return
+        }
+        for attempt in 0..<2 {
+            if (try? await probeHealth()) != nil { return }
+            if attempt == 0 { try? await Task.sleep(for: .seconds(1)) }
+        }
+        connectionLost()
+        await reprobeIfOffline()
     }
 
     private func waitUntilReady(id: UUID) async {
@@ -394,5 +464,23 @@ final class EngineController {
         guard !stopping else { return }
         crashedExecutablePath = launchedExecutablePath
         state = .failed(String(localized: "The engine stopped unexpectedly (exit code \(code))."))
+    }
+}
+
+/// How long an idle engine keeps its model in memory before Iris releases it.
+enum IdleMemoryRelease: Int, CaseIterable, Identifiable {
+    case never = 0, fiveMinutes = 5, fifteenMinutes = 15, thirtyMinutes = 30
+
+    static let key = "idleMemoryRelease"
+
+    var id: Self { self }
+    var delay: Duration? { self == .never ? nil : .seconds(rawValue * 60) }
+
+    var title: String {
+        switch self {
+        case .never: String(localized: "Never")
+        case .fiveMinutes, .fifteenMinutes, .thirtyMinutes:
+            Duration.seconds(rawValue * 60).formatted(.units(allowed: [.minutes], width: .wide).locale(.iris))
+        }
     }
 }

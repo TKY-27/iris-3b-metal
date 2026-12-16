@@ -69,6 +69,8 @@ final class Generator {
     @ObservationIgnored private var job: String?
     @ObservationIgnored private var cancelRequested = false
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// How the running depth or upscaling entry was asked to run.
+    @ObservationIgnored private var options = ProcessingOptions()
 
     var isBusy: Bool { active != nil }
 
@@ -94,9 +96,10 @@ final class Generator {
     @discardableResult
     func process(
         _ workflow: Workflow, image: URL, named name: String, in conversation: UUID?, project: UUID? = nil,
-        library: Library, engine: EngineController
+        options: ProcessingOptions = ProcessingOptions(), library: Library, engine: EngineController
     ) -> UUID? {
         guard !isBusy, !library.isReadOnly, workflow.needsImage else { return nil }
+        self.options = options
         let entry = Entry(workflow: workflow, inputName: name)
         guard let id = library.append(entry, to: conversation, project: project) else { return nil }
         start(entry, in: id, input: image, library: library, engine: engine)
@@ -104,14 +107,17 @@ final class Generator {
     }
 
     /// Runs a finished, failed or cancelled entry's request again as a new entry.
-    func rerun(_ entry: Entry, newSeed: Bool, in conversation: UUID, library: Library, engine: EngineController) {
+    func rerun(
+        _ entry: Entry, newSeed: Bool, in conversation: UUID, options: ProcessingOptions = ProcessingOptions(),
+        library: Library, engine: EngineController
+    ) {
         if var request = entry.request {
             if newSeed { request.seed = Int.random(in: GenerationSettings.seedRange) }
             generate([request], in: conversation, library: library, engine: engine)
         } else if FileManager.default.fileExists(atPath: library.inputURL(entry.id).path) {
             process(
                 entry.workflow, image: library.inputURL(entry.id), named: entry.inputName ?? "image",
-                in: conversation, library: library, engine: engine
+                in: conversation, options: options, library: library, engine: engine
             )
         }
     }
@@ -184,7 +190,7 @@ final class Generator {
                 try await library.write(png, for: entry.id, asInput: true)  // kept for "Run Again"
                 storedInput = entry.id
                 try checkCancellation()
-                id = try await client.submit(entry.workflow, png: png)
+                id = try await client.submit(entry.workflow, png: png, options: options)
             } else {
                 return (.failed("This entry has no input."), nil)
             }
@@ -222,15 +228,28 @@ final class Generator {
         if cancelRequested { throw CancellationError() }
     }
 
+    /// Status requests that may fail in a row (after 0.5, 1 and 2 s) before the engine counts as lost.
+    nonisolated static let pollRetries = 3
+
     /// Long-polls when offered; otherwise every 250 ms.
     private func poll(_ id: String, workflow: Workflow, client: EngineClient, maxWait: Double?) async throws -> JobStatus {
         var firstSample: (step: Int, time: ContinuousClock.Instant)?
         var known: Int?
+        var failures = 0
         while true {
             let asked = ContinuousClock.now
             let wait = maxWait.map { min(5, $0) }
             let after = wait == nil ? nil : known
-            let status = try await client.status(of: id, after: after, wait: after == nil ? nil : wait)
+            let status: JobStatus
+            do {
+                status = try await client.status(of: id, after: after, wait: after == nil ? nil : wait)
+                failures = 0
+            } catch EngineError.unreachable where failures < Self.pollRetries {
+                // a busy or just-woken Mac can drop one request; only a lasting silence means the engine is gone
+                failures += 1
+                try await Task.sleep(for: .milliseconds(250 << failures))
+                continue
+            }
             switch status.status {
             case .queued:
                 progress = Progress()

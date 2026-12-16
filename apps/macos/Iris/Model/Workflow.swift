@@ -31,16 +31,55 @@ enum Workflow: String, Codable, CaseIterable, Identifiable, Sendable {
     static let imageWorkflows: [Workflow] = [.upscale, .depth]
 }
 
+/// How depth and upscaling run, as the query of `POST /v1/depth` and `/v1/upscale`; kept
+/// between launches.
+struct ProcessingOptions: Codable, Equatable, Sendable {
+    /// The long side the depth model works at (`max_side`); the map comes back at the input's size.
+    var depthMaxSide = 1024
+    /// Reduce a large input to the restorer's size budget first (`budget`).
+    var upscaleBudget = true
+    /// Wavelet color correction against the input (`color_fix`).
+    var colorFix = true
+
+    static let depthSides = [512, 1024, 1536, 2048]
+    static let depthSideRange = 16...2048  // `MAX_DEPTH_SIDE` in `iris_metal.server`
+
+    func queryItems(for workflow: Workflow) -> [URLQueryItem] {
+        switch workflow {
+        case .create: []
+        case .depth: [URLQueryItem(name: "max_side", value: String(depthMaxSide.clamped(to: Self.depthSideRange)))]
+        case .upscale: [
+            URLQueryItem(name: "budget", value: upscaleBudget ? "1" : "0"),
+            URLQueryItem(name: "color_fix", value: colorFix ? "1" : "0"),
+        ]
+        }
+    }
+
+    private static let defaultsKey = "processingOptions.v1"
+
+    static func load(from defaults: UserDefaults) -> ProcessingOptions {
+        defaults.data(forKey: defaultsKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? ProcessingOptions()
+    }
+
+    func save(to defaults: UserDefaults) {
+        defaults.set(try? JSONEncoder().encode(self), forKey: Self.defaultsKey)
+    }
+}
+
 /// The size the engine's restorer makes of an image. Like `iris-metal serve` by default, it
 /// first reduces an input larger than 512 pixels on the short side or 1024 on the long side
-/// (upstream `fit_budget`), then enlarges it four times.
+/// (upstream `fit_budget`), then enlarges it four times. Without the budget it enlarges the
+/// input as it is, which the engine allows only up to `maxUnbudgetedPixels`.
 enum Upscaling {
     static let factor = 4
     /// The widest input the engine accepts (`check_upscale_input`).
     static let maxAspect = 4
+    /// `MAX_UNBUDGETED_UPSCALE_PIXELS` in `iris_metal.server`: 512 × 1024.
+    static let maxUnbudgetedPixels = 512 * 1024
 
     /// The copy the restorer works on: the input, or a reduced copy of a large one.
-    static func workingSize(for input: CGSize) -> CGSize {
+    static func workingSize(for input: CGSize, budget: Bool = true) -> CGSize {
+        guard budget else { return input }
         let (width, height) = (input.width, input.height)
         let scale = min(1, 512 / min(width, height), 1024 / max(width, height))
         guard scale < 1 else { return input }
@@ -49,8 +88,8 @@ enum Upscaling {
         return CGSize(width: side(width), height: side(height))
     }
 
-    static func output(for input: CGSize) -> CGSize {
-        let working = workingSize(for: input)
+    static func output(for input: CGSize, budget: Bool = true) -> CGSize {
+        let working = workingSize(for: input, budget: budget)
         return CGSize(width: working.width * CGFloat(factor), height: working.height * CGFloat(factor))
     }
 
@@ -58,11 +97,18 @@ enum Upscaling {
         min(input.width, input.height) > 0 && max(input.width, input.height) <= CGFloat(maxAspect) * min(input.width, input.height)
     }
 
-    /// Why an image is not upscaled, or nil when it can be: the engine refuses a long, thin one,
-    /// and one larger than the result would only come out smaller.
-    static func refusal(for input: CGSize) -> String? {
+    /// Why an image is not upscaled, or nil when it can be: the engine refuses a long, thin one
+    /// and, without the budget, a large one; with the budget, one larger than the result would
+    /// only come out smaller.
+    static func refusal(for input: CGSize, budget: Bool = true) -> String? {
         guard accepts(input) else {
             return String(localized: "Too long and thin to upscale: the long side may be at most \(maxAspect) times the short side (this is \(input.pixelLabel)).")
+        }
+        if !budget {
+            guard Int(input.width) * Int(input.height) <= maxUnbudgetedPixels else {
+                return String(localized: "Too large to upscale without the size budget: at most \(maxUnbudgetedPixels.formatted()) pixels, such as 512 × 1024 (this is \(input.pixelLabel)). Turn on the automatic size budget.")
+            }
+            return nil
         }
         guard output(for: input).width > input.width else {
             return String(localized: "Already larger than an upscale (\(output(for: input).pixelLabel)): the restorer works on a copy reduced to \(workingSize(for: input).pixelLabel).")

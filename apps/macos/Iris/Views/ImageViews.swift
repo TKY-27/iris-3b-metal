@@ -45,11 +45,14 @@ struct StoredImage: View {
 /// Copy and Save As for result files.
 @MainActor
 enum ImageActions {
+    /// Reads the PNG off the main thread, then puts it on the pasteboard.
     static func copy(_ url: URL) {
-        guard let data = try? Data(contentsOf: url) else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setData(data, forType: .png)
+        Task {
+            guard let data = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: url) }).value else { return }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setData(data, forType: .png)
+        }
     }
 
     static func saveAs(_ url: URL, suggestedName: String) {

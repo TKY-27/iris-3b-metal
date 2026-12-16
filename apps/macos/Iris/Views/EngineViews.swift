@@ -2,12 +2,12 @@ import SwiftUI
 
 struct EngineStatus: View {
     @Environment(EngineController.self) private var engine
-    @Environment(\.openSettings) private var openSettings
+    @Environment(Workspace.self) private var workspace
 
     var body: some View {
         switch engine.state {
         case .ready:
-            status(Text(String(localized: "Engine ready")), dot: .green)
+            status(String(localized: "Engine ready"), ok: true)
         case .starting:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
@@ -16,23 +16,86 @@ struct EngineStatus: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .accessibilityElement(children: .combine)
+        case .stopped where engine.stoppedToSaveMemory:
+            Text(String(localized: "Engine sleeping"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help(String(localized: "Stopped to free memory; it starts again with the next request."))
         case .stopped, .failed:
-            Button { openSettings() } label: {
-                status(Text(String(localized: "Engine offline")), dot: .orange)
+            Button { workspace.openControls(.engine) } label: {
+                status(String(localized: "Engine offline"), ok: false)
             }
             .buttonStyle(.plain)
             .help(String(localized: "Open the engine settings"))
         }
     }
 
-    private func status(_ text: Text, dot: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(dot).frame(width: 7, height: 7).accessibilityHidden(true)
-            text
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
+    private func status(_ text: String, ok: Bool) -> some View {
+        StatusLabel(text, ok: ok)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+}
+
+/// App-wide engine chores with nothing to show: the Dock badge, what the engine reports after
+/// each request, reconnecting after activation or sleep, and releasing memory when idle. A leaf
+/// view, so progress updates re-render only it and not the window's gallery.
+struct EngineHousekeeping: View {
+    @Environment(EngineController.self) private var engine
+    @Environment(Generator.self) private var generator
+    @Environment(ModelManager.self) private var models
+    @AppStorage(IdleMemoryRelease.key) private var idleRelease = IdleMemoryRelease.never
+
+    private struct IdleState: Equatable {
+        let release: IdleMemoryRelease
+        let idle: Bool
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onChange(of: dockBadge, initial: true) { _, badge in NSApp.dockTile.badgeLabel = badge }
+            .task(id: engine.state) {
+                if engine.state == .ready { await models.refresh(client: engine.client) }
+            }
+            .onChange(of: generator.isBusy) { _, busy in
+                // a request may have loaded a model or downloaded weights
+                guard !busy else { return }
+                Task {
+                    await engine.refreshHealth()
+                    await models.refresh(client: engine.client)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                guard !AppDelegate.isTestHost else { return }
+                Task { await engine.reprobeIfOffline() }
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                guard !AppDelegate.isTestHost else { return }
+                Task { await engine.verifyAfterWake() }
+            }
+            .task(id: IdleState(release: idleRelease, idle: holdsIdleModel)) {
+                guard let delay = idleRelease.delay, holdsIdleModel else { return }
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return  // work started or the setting changed
+                }
+                await engine.releaseMemory()
+            }
+    }
+
+    /// "42%" while a request reports progress.
+    private var dockBadge: String? {
+        guard generator.isBusy, let fraction = generator.progress.fraction else { return nil }
+        return fraction.formatted(.percent.precision(.fractionLength(0)).locale(.iris))
+    }
+
+    /// A model is resident and nothing is using or fetching it.
+    private var holdsIdleModel: Bool {
+        engine.state == .ready && !generator.isBusy && models.download == nil
+            && (engine.health?.resident != nil || engine.health?.loadedModel != nil)
     }
 }
 
@@ -45,6 +108,17 @@ struct EngineBanner: View {
         switch engine.state {
         case .ready:
             EmptyView()
+        case .stopped where engine.stoppedToSaveMemory:
+            HStack(spacing: 10) {
+                Label(String(localized: "The engine was stopped to free memory. It starts again with your next request."), systemImage: "moon.zzz")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button(String(localized: "Start Now")) { Task { await engine.start() } }
+                    .controlSize(.small)
+            }
+            .toast()
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         case .starting:
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 ProgressView().controlSize(.small)
@@ -79,11 +153,12 @@ struct EngineBanner: View {
 struct SetupCard: View {
     @Environment(EngineController.self) private var engine
     @Environment(EngineInstaller.self) private var installer
-    @Environment(\.openSettings) private var openSettings
+    @Environment(Workspace.self) private var workspace
     @Environment(\.openURL) private var openURL
     var showsSettingsButton = true
     @State private var dropTargeted = false
-    @State private var found: [URL] = []
+    /// Engines found on disk other than the one that failed; scanned off the main thread.
+    @State private var alternatives: [URL] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -145,13 +220,13 @@ struct SetupCard: View {
             Task { await engine.use(executable) }
             return true
         } isTargeted: { dropTargeted = $0 }
-        .task(id: engine.state) { found = EngineController.discoveredExecutables() }
-    }
-
-    /// Engines found that are not the one that failed.
-    private var alternatives: [URL] {
-        let current = engine.resolvedExecutable()?.resolvingSymlinksInPath()
-        return found.filter { $0.resolvingSymlinksInPath() != current }
+        .task(id: engine.state) {
+            let path = engine.executablePath
+            alternatives = await Task.detached(priority: .utility) {
+                let current = EngineController.resolve(path: path)?.resolvingSymlinksInPath()
+                return EngineController.discoveredExecutables().filter { $0.resolvingSymlinksInPath() != current }
+            }.value
+        }
     }
 
     @ViewBuilder private var installerSection: some View {
@@ -228,7 +303,7 @@ struct SetupCard: View {
             .disabled(engine.isRestarting || installer.isRunning)
         CopyAgentPromptButton()
         if showsSettingsButton {
-            Button(String(localized: "Engine Settings…")) { openSettings() }
+            Button(String(localized: "Engine Settings…")) { workspace.openControls(.engine) }
         }
     }
 

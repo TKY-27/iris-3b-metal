@@ -129,8 +129,10 @@ struct EngineHealth: Decodable, Sendable {
     var loadedModel: String? = nil
     /// Longest status wait; nil on older engines.
     var maxJobWaitSeconds: Double? = nil
+    /// `POST /v1/unload` releases the resident model; nil on engines before it.
+    var supportsUnload: Bool? = nil
 
-    static let instructionsURL = URL(string: "https://github.com/TKY-27/iris-3b-metal#quick-start")!
+    static let instructionsURL = URL(string: "https://github.com/TKY-27/iris-3b-metal#get-started")!
 
     enum CodingKeys: String, CodingKey {
         case resident, queued
@@ -139,6 +141,7 @@ struct EngineHealth: Decodable, Sendable {
         case supportedModels = "supported_models"
         case loadedModel = "loaded_model"
         case maxJobWaitSeconds = "max_job_wait_seconds"
+        case supportsUnload = "supports_unload"
     }
 
     func supports(_ model: GenerationModel) -> Bool {
@@ -150,8 +153,10 @@ struct EngineHealth: Decodable, Sendable {
             return String(localized: "This engine uses API \(apiVersion); Iris requires API 1. See Engine update instructions in Settings.")
         }
         if let engineVersion {
-            guard let version = ReleaseVersion(engineVersion), version.major == 0, [3, 5, 6, 7].contains(version.minor) else {
-                return String(localized: "Engine \(engineVersion) is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x or 0.7.x; see Settings.")
+            let version = EngineVersion(engineVersion)
+            // a source install ("0+unknown") is accepted only when it speaks API 1
+            guard version?.isSupported == true || (version?.isDevelopmentBuild == true && apiVersion == 1) else {
+                return String(localized: "Engine \(engineVersion) is not supported by this app. Use iris-metal 0.3.x, 0.5.x, 0.6.x, 0.7.x or 1.x; see Settings.")
             }
         }
         return nil
@@ -161,6 +166,30 @@ struct EngineHealth: Decodable, Sendable {
         compatibilityIssue ?? ((engineVersion == nil || apiVersion == nil)
             ? String(localized: "This legacy engine does not report its version. Compatibility cannot be fully verified.") : nil)
     }
+}
+
+/// An engine version as Python packaging writes it: "0.7.0", "1.0.0rc1", "1.1.dev3+g12ab", or
+/// "0+unknown" from a checkout without tags. Lenient on purpose; app updates compare strict
+/// `ReleaseVersion`s instead.
+struct EngineVersion: Equatable, Sendable {
+    let major: Int
+    /// Nil for a bare major such as "0+unknown".
+    let minor: Int?
+
+    init?(_ text: String) {
+        guard let match = text.wholeMatch(of: /v?(\d+)(?:\.(\d+))?(?:\.\d+)*(?:[-_.+!]?[0-9A-Za-z][0-9A-Za-z.+_-]*)?/),
+              let major = Int(match.output.1) else { return nil }
+        self.major = major
+        minor = match.output.2.flatMap { Int($0) }
+    }
+
+    /// The API 1 releases this app was tested with.
+    var isSupported: Bool {
+        major == 1 || (major == 0 && [3, 5, 6, 7].contains(minor))
+    }
+
+    /// A source install without a release number.
+    var isDevelopmentBuild: Bool { major == 0 && minor == nil }
 }
 
 enum EngineError: LocalizedError {
@@ -202,8 +231,15 @@ struct EngineClient: Sendable {
     }
 
     /// Depth or upscaling of an image, sent as PNG.
-    func submit(_ workflow: Workflow, png: Data) async throws -> String {
-        try await post(workflow == .depth ? "depth" : "upscale", body: png)
+    func submit(_ workflow: Workflow, png: Data, options: ProcessingOptions = ProcessingOptions()) async throws -> String {
+        try await post(workflow == .depth ? "depth" : "upscale", query: options.queryItems(for: workflow), body: png)
+    }
+
+    /// Releases the resident model's memory; only when health reports `supports_unload`.
+    func unload() async throws {
+        var request = URLRequest(url: baseURL.appending(path: "unload"))
+        request.httpMethod = "POST"
+        _ = try await send(request)
     }
 
     /// Waits `wait` seconds for a newer revision.
@@ -240,8 +276,10 @@ struct EngineClient: Sendable {
     }
 
     /// Submits a job and returns its id.
-    private func post(_ path: String, body: Data, type: String? = nil) async throws -> String {
-        var request = URLRequest(url: baseURL.appending(path: path))
+    private func post(_ path: String, query: [URLQueryItem] = [], body: Data, type: String? = nil) async throws -> String {
+        var url = baseURL.appending(path: path)
+        if !query.isEmpty { url.append(queryItems: query) }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(type, forHTTPHeaderField: "Content-Type")
         request.httpBody = body

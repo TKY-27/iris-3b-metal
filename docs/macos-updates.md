@@ -52,18 +52,47 @@ Continue only if the ZIP, wheel and constraints file all report `OK`.
 
 Iris discovers `~/.local/share/iris-engine-*` (newest release first) and
 `~/Library/Application Support/Iris/Engine` automatically when the custom path in Settings is
-left empty.
+left empty. Choosing an engine in Settings, or applying a new path, launches that engine even
+when another engine already answers on the port; Iris then uses a free loopback port.
 
-Use ⌘F to search, ⌘I to inspect an image, ⌘L to focus the prompt, ⇧⌘R to swap canvas orientation
-and ⇧⌘G to toggle the gallery. The library lives in `~/Library/Application Support/Iris`.
+The in-app installer builds the new environment beside the current one
+(`Engine.installing`) and replaces the current one only after the new engine passes its check.
+The replaced environment goes to the Trash. A failed or cancelled install leaves the current
+engine as it was.
+
+## Settings and controls
+
+The Settings button at the bottom left of the window, or ⌘,, opens every setting in one panel:
+
+- **Generation**: model, canvas size, steps, guidance, seed and negative prompt.
+- **Image Processing**: depth resolution (`max_side` 512–2048) and, for Restore and Upscale,
+  wavelet color correction (`color_fix`) and the automatic size budget (`budget`). Without
+  the budget, the engine accepts inputs of at most 512 × 1024 pixels.
+- **Engine & Memory**: status, version, port, the resident model, **Release GPU Memory** and an
+  idle timer (5, 15 or 30 minutes). Engines that report `supports_unload` unload the model with
+  `POST /v1/unload`. With older engines, Iris stops an engine it launched and starts it again
+  with the next request; it leaves an engine started elsewhere running.
+- **Models & Library**: downloads, the model files in Finder, free disk space and the library.
+- **General**: appearance, the pointer-reactive canvas and updates.
+
+Esc, a click outside the panel or its close button dismisses it.
+
+Use ⌘F to search, ⌘I to show or hide details, ⌘L to focus the prompt, ⌘↩ to generate, ⌘. to stop,
+⇧⌘R to swap canvas orientation and ⇧⌘G to toggle the gallery. The library lives in
+`~/Library/Application Support/Iris`.
 
 ## Update
 
 Automatic checks contact GitHub and can be disabled in Settings. **View Release** opens
 the download page. Keep the previous environment until the new one works.
 
-Iris 0.7.0 accepts engines 0.3.x, 0.5.x, 0.6.x and 0.7.x with HTTP API v1. Turbo and the in-app
-model hub require an engine that advertises them.
+Iris accepts engines 0.3.x, 0.5.x, 0.6.x, 0.7.x and 1.x with HTTP API v1, including
+pre-releases such as `1.0.0rc1`. A source checkout that reports `0+unknown` is accepted when it
+reports API v1. Turbo, the in-app model hub and memory release require an engine that
+advertises them.
+
+Iris passes `IRIS_PARENT_PID` to an engine it launches. Engines from 1.0 exit when Iris is
+gone, even after a crash or Force Quit; earlier engines ignore the variable.
 
 ## Build from source
 

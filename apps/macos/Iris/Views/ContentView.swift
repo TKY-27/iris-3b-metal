@@ -7,17 +7,20 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(Library.self) private var library
     @Environment(Workspace.self) private var workspace
-    @Environment(Generator.self) private var generator
-    @Environment(EngineController.self) private var engine
-    @Environment(ModelManager.self) private var models
     @State private var previewURL: URL?
     @State private var composerHeight: CGFloat = 0
+    @State private var columns = NavigationSplitViewVisibility.all
     @SceneStorage("showsInspector") private var showsInspector = true
+
+    /// With the sidebar collapsed, the Settings button floats in the window's bottom-left corner.
+    private var sidebarCollapsed: Bool { columns == .detailOnly }
 
     private var composer: some View {
         Composer()
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 24)
+            // room for the floating Settings button beside the composer
+            .padding(.leading, sidebarCollapsed ? 40 : 0)
             .padding(.top, 8)
             .padding(.bottom, 16)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
@@ -27,7 +30,7 @@ struct ContentView: View {
         @Bindable var workspace = workspace
         let scope = workspace.selection ?? .allImages
         let items = Gallery.items(of: library.conversations, in: scope, matching: workspace.searchText)
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 340)
         } detail: {
@@ -48,6 +51,14 @@ struct ContentView: View {
                         composer
                         Spacer(minLength: 0)
                     }
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if sidebarCollapsed {
+                    ControlsButton(placement: .floating)
+                        .padding(.leading, 16)
+                        .padding(.bottom, 20)
+                        .transition(.opacity)
                 }
             }
             // The column takes the height it is given. Its content's minimum height depends on its
@@ -94,17 +105,9 @@ struct ContentView: View {
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        if workspace.showsGallery {
-                            showsInspector.toggle()
-                        } else {
-                            workspace.showsGallery = true
-                            showsInspector = true
-                        }
-                    } label: {
+                    Button(action: toggleInspector) {
                         Label(showsInspector && workspace.showsGallery ? String(localized: "Hide Details") : String(localized: "Show Details"), systemImage: "info.circle")
                     }
-                    .keyboardShortcut("i", modifiers: .command)
                     .help(showsInspector && workspace.showsGallery ? String(localized: "Hide Details (⌘I)") : String(localized: "Show Details (⌘I)"))
                 }
             }
@@ -117,16 +120,11 @@ struct ContentView: View {
         .onChange(of: library.projects.map(\.id)) { _, ids in
             if let project = workspace.project, !ids.contains(project) { workspace.selection = .allImages }
         }
-        .onChange(of: generator.isBusy ? generator.progress.percent : nil, initial: true) { _, percent in
-            NSApp.dockTile.badgeLabel = percent.map { "\($0)%" }
-        }
-        .task(id: engine.state) {
-            if engine.state == .ready { await models.refresh(client: engine.client) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard !AppDelegate.isTestHost else { return }
-            Task { await engine.reprobeIfOffline() }
-        }
+        .overlay { ControlsOverlay() }
+        .background { EngineHousekeeping() }
+        // the View menu's Show Details names the current state and asks for a toggle
+        .onChange(of: showsInspector && workspace.showsGallery, initial: true) { _, shows in workspace.showsDetails = shows }
+        .onChange(of: workspace.detailsToggleRequests) { toggleInspector() }
         .libraryEditing()
         .alert(
             String(localized: "Library"),
@@ -135,6 +133,15 @@ struct ContentView: View {
             Button(String(localized: "OK")) { library.problem = nil }
         } message: {
             Text(library.problem ?? "")
+        }
+    }
+
+    private func toggleInspector() {
+        if workspace.showsGallery {
+            showsInspector.toggle()
+        } else {
+            workspace.showsGallery = true
+            showsInspector = true
         }
     }
 

@@ -14,12 +14,15 @@ struct GalleryCard: View {
     @Environment(Library.self) private var library
     @Environment(Generator.self) private var generator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let entry: Entry
     let isSelected: Bool
     /// Whether gallery keyboard navigation is active.
     let isFocused: Bool
     var quickActions = QuickActions()
     @State private var hovering = false
+    /// Where the pointer is over the image, for the specular highlight.
+    @State private var pointer: CGPoint?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -52,6 +55,12 @@ struct GalleryCard: View {
         .accessibilityValue(accessibilityValue)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .modifier(QuickAccessibilityActions(actions: entry.isDone ? quickActions : QuickActions()))
+        .task(id: entry.isDone) {
+            // an upscaled result's size decides whether its menu offers another upscale
+            if entry.isDone, entry.request == nil, entry.workflow == .upscale {
+                await ImageFiles.measure(library.imageURL(entry.id))
+            }
+        }
         .onChange(of: entry.outcome) { old, _ in
             guard old == .running else { return }
             AccessibilityNotification.Announcement(entry.isDone ? String(localized: "Image ready") : String(localized: "The request ended")).post()
@@ -65,7 +74,11 @@ struct GalleryCard: View {
         Group {
             if entry.isDone {
                 StoredImage(url: library.imageURL(entry.id), maxPixels: 640, aspectRatio: entry.aspectRatio)
+                    .overlay { if lifted, !reduceTransparency { Specular(pointer: pointer) } }
                     .clipShape(shape)
+                    .onContinuousHover(coordinateSpace: .local) { phase in
+                        if case let .active(location) = phase { pointer = location } else { pointer = nil }
+                    }
                     .transition(.modifier(active: BlurReveal(radius: 14, opacity: 0), identity: BlurReveal(radius: 0, opacity: 1)))
             } else {
                 tile
@@ -175,6 +188,27 @@ private struct BlurReveal: ViewModifier {
 
     func body(content: Content) -> some View {
         content.blur(radius: radius).opacity(opacity)
+    }
+}
+
+/// A soft light that follows the pointer across a lifted image, as if the print caught a lamp.
+/// Faint by design: it brightens dark areas a little and vanishes on bright ones.
+private struct Specular: View {
+    let pointer: CGPoint?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let center = pointer.map { UnitPoint(x: $0.x / max(size.width, 1), y: $0.y / max(size.height, 1)) } ?? .top
+            RadialGradient(
+                colors: [.white.opacity(0.1), .white.opacity(0)],
+                center: center, startRadius: 0, endRadius: max(size.width, size.height) * 0.7
+            )
+            .blendMode(.plusLighter)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .transition(.opacity)
     }
 }
 
