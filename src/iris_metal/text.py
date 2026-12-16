@@ -143,14 +143,9 @@ class StreamingQwen3VLEncoder:
             )
         ):
             raise ValueError("text encoder index must name flat shard files within its snapshot")
-        paths = {key: root / shard for key, shard in weight_map.items() if key.startswith(_PREFIX)}
-        headers = {}
-        for path in set(paths.values()):
-            with path.open("rb") as file:
-                headers[path] = read_header(file)
-        name = _PREFIX + "embed_tokens.weight"
-        self._embedding = paths[name], headers[paths[name]][name]
-        self._layers = [_plan_layer(index, paths, headers) for index in range(self.hidden_layers[-1])]
+        self._weight_map = {key: root / shard for key, shard in weight_map.items()}
+        self._embedding: tuple[Path, TensorInfo] | None = None
+        self._layers: list[_Layer] = []
         self._readers: dict[Path, BinaryIO] = {}
         self._sources: list[torch.Tensor] = []
         self._buffers: list[torch.Tensor] = []
@@ -162,6 +157,18 @@ class StreamingQwen3VLEncoder:
         self.caption_budget = cfg.max_length - len(self._suffix)
         if self.caption_budget < 1:
             raise ValueError(f"text_encoder.max_length={cfg.max_length} leaves no room for a caption")
+
+    def _ensure_plan(self) -> None:
+        if self._embedding is not None:
+            return
+        paths = {key: path for key, path in self._weight_map.items() if key.startswith(_PREFIX)}
+        headers = {}
+        for path in set(paths.values()):
+            with path.open("rb") as file:
+                headers[path] = read_header(file)
+        name = _PREFIX + "embed_tokens.weight"
+        self._embedding = paths[name], headers[paths[name]][name]
+        self._layers = [_plan_layer(index, paths, headers) for index in range(self.hidden_layers[-1])]
 
     def _advise(self, index: int) -> None:
         if index < len(self._layers):
@@ -274,6 +281,8 @@ class StreamingQwen3VLEncoder:
 
     @torch.no_grad()
     def _encode(self, texts: list[str], raise_if_cancelled: Callable[[], None] | None) -> TextEncoding:
+        self._ensure_plan()
+        assert self._embedding is not None
         sequences = self._token_ids(texts)
         paths = {span.path for layer in self._layers for span in layer.spans}
         paths.add(self._embedding[0])

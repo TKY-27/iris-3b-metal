@@ -61,7 +61,7 @@ MAX_UPLOAD_PIXELS = 50_000_000
 MAX_PIXELS = 2048 * 2048
 MAX_STEPS = 500
 MAX_DEPTH_SIDE = 2048
-# without the budget, inputs may cover what the budget would leave (512 x 1024; 2048 x 4096 at 4x)
+# without the budget, inputs may have at most 512 * 1024 pixels (at most 30 tiles at 4x within 4:1)
 MAX_UNBUDGETED_UPSCALE_PIXELS = 512 * 1024
 KEEP_FINISHED = 32
 MAX_JOB_WAIT_S = 10  # each long poll holds a thread
@@ -306,10 +306,9 @@ def status_wait(query: dict) -> tuple[int, float] | None:
 
 
 def host_name(header: str) -> str:
-    """``Host`` header -> the name without port or IPv6 brackets."""
-    if header.startswith("["):
-        return header[1 : header.find("]")]
-    return header.rsplit(":", 1)[0]
+    """``Host`` header -> the name without port or IPv6 brackets, or ``""`` if malformed."""
+    match = re.fullmatch(r"\[([^\[\]]+)\](?::[0-9]+)?|([^:\[\]@/?#\s]+)(?::[0-9]+)?", header)
+    return (match[1] or match[2]) if match else ""
 
 
 def decode_upload(data: bytes) -> Image.Image:
@@ -680,10 +679,8 @@ def make_handler(runner: JobRunner):
             if limit is None:
                 self._send(404, {"error": "unknown endpoint"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                length = -1
+            raw_length = self.headers.get("Content-Length", "0")
+            length = int(raw_length) if re.fullmatch(r"[0-9]+", raw_length) else -1
             if length < 0:
                 self._send(400, {"error": "invalid Content-Length"})
                 return

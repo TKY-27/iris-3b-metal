@@ -988,7 +988,7 @@ def test_lengths_and_literals_on_the_wire(api):
     request is answered; only the well-formed one is queued, with its 63-bit seed intact,
     and the two intake places are free again afterwards.
     """
-    for length in ("-1", "1e3", "0x10", "ten", ""):
+    for length in ("-1", "+0", "+5", "0_0", "5_0", "5 0", "\xb2", "1e3", "0x10", "ten", ""):
         assert post_image(api, b"", **{"Content-Length": length})[0] == 400
     assert post_image(api, b"", **{"Content-Length": str(MAX_JSON_BYTES + 1)})[0] == 413
     for literal in (
@@ -1039,6 +1039,9 @@ def test_browser_and_foreign_host_requests_are_refused_before_any_effect(api):
         f"localhost.evil.example:{port}": False,
         f"0.0.0.0:{port}": False,
         f"[::ffff:127.0.0.1]:{port}": False,
+        "[::1x": False,
+        "[::1]:bad": False,
+        "localhost:80@evil.example": False,
         None: False,
     }
     origins = [None, "null", "https://evil.example", f"http://127.0.0.1:{port}"]
@@ -1249,7 +1252,7 @@ def test_only_flat_shard_names_inside_the_snapshot_are_ever_used(shard, flat, tm
     tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: [1, 2, 3])
     auto = SimpleNamespace(from_pretrained=lambda path: tokenizer)
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=auto))
-    monkeypatch.setattr(text_module, "safe_open", lambda *args, **kwargs: pytest.fail("opened a weight"))
+    monkeypatch.setattr(text_module, "read_header", lambda *args, **kwargs: pytest.fail("opened a weight"))
     cfg = TextEncoderConfig(pretrained=str(root), dim=64, max_length=24, hidden_layers=[1])
     if is_hostile:
         with pytest.raises(ValueError, match="flat shard files"):
