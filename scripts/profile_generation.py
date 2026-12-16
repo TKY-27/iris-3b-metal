@@ -30,8 +30,9 @@ def main():
     parser.add_argument("--prompt", default="A red fox sleeping in fresh snow, golden hour")
     parser.add_argument("--steps", type=int)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--size", type=int, default=1024)
+    parser.add_argument("--size", default="1024", help="square pixels (e.g. 1024) or WIDTHxHEIGHT")
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--changed-prompt", help="optional prompt for an additional warm changed-prompt run")
     parser.add_argument(
         "--compare-head", type=Path, help="pipeline.py to compare; reuses this engine, so not engine parity"
     )
@@ -39,6 +40,11 @@ def main():
     args = parser.parse_args()
     if args.repeats < 2:
         parser.error("--repeats must include a cold and warm request (at least 2)")
+    if "x" in str(args.size):
+        w_str, h_str = str(args.size).split("x", 1)
+        width, height = int(w_str), int(h_str)
+    else:
+        width = height = int(args.size)
     if args.out.exists() or args.out.is_symlink():
         parser.error(f"output already exists: {args.out}")
     try:
@@ -66,9 +72,9 @@ def main():
             super().__init__(*args, **kwargs)
             stages.append({"phase": "qwen_tokenizer_setup", "seconds": time.perf_counter() - start})
 
-        def encode(self, texts):
+        def encode(self, texts, *args, **kwargs):
             start = time.perf_counter()
-            result = super().encode(texts)
+            result = super().encode(texts, *args, **kwargs)
             torch.mps.synchronize()
             stages.append(
                 {
@@ -91,13 +97,14 @@ def main():
     pipe = IrisPipeline(args.checkpoint)
     results["init_seconds"] = time.perf_counter() - start
     peak_footprint_gib(_INTERVAL_MAX_FOOTPRINT)
-    for i in range(args.repeats):
+    prompts = [args.prompt] * args.repeats + ([args.changed_prompt] if args.changed_prompt else [])
+    for i, req_prompt in enumerate(prompts):
         callbacks = []
         start = time.perf_counter()
         image = pipe(
-            [args.prompt],
-            height=args.size,
-            width=args.size,
+            [req_prompt],
+            height=height,
+            width=width,
             steps=args.steps,
             seed=args.seed,
             on_step=lambda step, total, callbacks=callbacks, start=start: callbacks.append(
@@ -109,6 +116,7 @@ def main():
         image.save(target, pnginfo=png_info(image))
         results["requests"].append(
             {
+                "kind": "cold" if i == 0 else ("changed_prompt" if i >= args.repeats else "warm_repeat"),
                 "seconds": seconds,
                 "steps": callbacks,
                 "physical_peak_gib": peak_footprint_gib(_INTERVAL_MAX_FOOTPRINT),
@@ -131,7 +139,7 @@ def main():
         head._engine = pipe._engine
         head._encodings = pipe._encodings
         start = time.perf_counter()
-        baseline = head([args.prompt], height=args.size, width=args.size, steps=args.steps, seed=args.seed)[0]
+        baseline = head([args.prompt], height=height, width=width, steps=args.steps, seed=args.seed)[0]
         results["head_comparison"] = {
             "pipeline_path": str(head_path),
             "pipeline_sha256": head_sha256,
@@ -149,7 +157,7 @@ def main():
     }
     if args.reload:
         start = time.perf_counter()
-        reloaded = pipe([args.prompt], height=args.size, width=args.size, steps=args.steps, seed=args.seed)[0]
+        reloaded = pipe([args.prompt], height=height, width=width, steps=args.steps, seed=args.seed)[0]
         results["reload"] = {
             "seconds": time.perf_counter() - start,
             "pixels_bitwise_equal": reloaded.tobytes() == image.tobytes(),
