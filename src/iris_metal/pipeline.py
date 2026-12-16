@@ -56,6 +56,15 @@ class TextCache:
         self.key = None
 
 
+def _redact_home(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        rel = resolved.relative_to(Path.home().resolve())
+    except ValueError:
+        return str(resolved)
+    return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+
+
 def release_memory() -> None:
     """Return freed GPU memory to the system, e.g. after dropping a model."""
     gc.collect()
@@ -414,7 +423,7 @@ class IrisPipeline:
     def _metadata(self, images, prompts, height, width, seed, steps, cfg_scale, negative_prompt):
         metadata = {
             "model": self.model,
-            "checkpoint": str(self.checkpoint.resolve()),
+            "checkpoint": _redact_home(self.checkpoint),
             "config_sha256": recipe_hash(self.checkpoint, "config.yaml"),
             "hf_revision": checkpoint_revision(self.checkpoint),
             "checkpoint_sha256": checkpoint_sha256(self.checkpoint),
@@ -466,17 +475,18 @@ class IrisPipeline:
             sigmas = self.sigmas
             num_train_timesteps = self.cfg.flow.num_train_timesteps
             prediction = self.cfg.flow.prediction
-            for i, s in enumerate(sigmas):
-                t = torch.full((x.shape[0],), s * num_train_timesteps, device=x.device, dtype=torch.float32)
+            sigma = torch.full((x.shape[0], 1, 1, 1), sigmas[0], device=x.device, dtype=torch.float32)
+            for i in range(len(sigmas)):
+                t = sigma.flatten() * num_train_timesteps
                 reporter.before_step()
                 out = model(x, t, cond)
                 reporter.queued()
-                clean = out if prediction == "x" else x - s * out
+                clean = out if prediction == "x" else x - sigma * out
                 del out
                 if i + 1 < len(sigmas):
-                    s_next = sigmas[i + 1]
-                    implied_noise = (x - (1.0 - s) * clean) / s
-                    x = (1.0 - s_next) * clean + s_next * implied_noise
+                    implied_noise = (x - (1 - sigma) * clean) / sigma
+                    sigma = torch.full_like(sigma, sigmas[i + 1])
+                    x = (1 - sigma) * clean + sigma * implied_noise
                     del clean, implied_noise
             reporter.finish()
             images = to_images(require_finite(clean), clamped=False)

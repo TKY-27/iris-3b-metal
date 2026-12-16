@@ -180,6 +180,13 @@ def _qk_norm_rope_pair(
     return q * cos + _swap_halves(q) * sin, k * cos + _swap_halves(k) * sin
 
 
+def _swiglu_mlp(x: torch.Tensor, w_gate: torch.Tensor, w_up: torch.Tensor) -> torch.Tensor:
+    fn = getattr(_kernels, "swiglu_up_nax", None)
+    if fn is not None:
+        return fn(x, w_gate, w_up)
+    return silu_mul_(F.linear(x, w_gate), F.linear(x, w_up))
+
+
 _PARTS = {
     "input_layernorm": "input_layernorm",
     "post_attention_layernorm": "post_attention_layernorm",
@@ -421,7 +428,7 @@ class StreamingQwen3VLEncoder:
             w["post_attention_layernorm"],
             self.eps,
         )
-        h = h + F.linear(silu_mul_(F.linear(x, w["gate_proj"]), F.linear(x, w["up_proj"])), w["down_proj"])
+        h = h + F.linear(_swiglu_mlp(x, w["gate_proj"], w["up_proj"]), w["down_proj"])
         return h, (k, v)
 
     def encode(self, texts: list[str], raise_if_cancelled: Callable[[], None] | None = None) -> TextEncoding:

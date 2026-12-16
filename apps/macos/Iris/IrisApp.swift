@@ -31,10 +31,16 @@ struct IrisApp: App {
                 OpenControlsButton().environment(delegate.workspace)
             }
             CommandGroup(replacing: .newItem) {
-                Button(String(localized: "New Image")) { delegate.workspace.newImage() }
-                    .keyboardShortcut("n")
-                Button(String(localized: "New Project…")) { delegate.workspace.naming = .newProject(moving: nil) }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                Button(String(localized: "New Image")) {
+                    delegate.workspace.showsControls = false
+                    delegate.workspace.newImage()
+                }
+                .keyboardShortcut("n")
+                Button(String(localized: "New Project…")) {
+                    delegate.workspace.showsControls = false
+                    delegate.workspace.naming = .newProject(moving: nil)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
             }
             CommandGroup(after: .sidebar) {
                 GalleryVisibilityButton()
@@ -55,10 +61,16 @@ struct IrisApp: App {
                 HelpLinks()
             }
             CommandGroup(after: .textEditing) {
-                Button(String(localized: "Find Images…")) { delegate.workspace.focusSearch() }
-                    .keyboardShortcut("f")
-                Button(String(localized: "Focus Prompt")) { delegate.workspace.focusPrompt() }
-                    .keyboardShortcut("l")
+                Button(String(localized: "Find Images…")) {
+                    delegate.workspace.showsControls = false
+                    delegate.workspace.focusSearch()
+                }
+                .keyboardShortcut("f")
+                Button(String(localized: "Focus Prompt")) {
+                    delegate.workspace.showsControls = false
+                    delegate.workspace.focusPrompt()
+                }
+                .keyboardShortcut("l")
                 Button(String(localized: "Swap Orientation")) {
                     delegate.workspace.settings.size = delegate.workspace.settings.size.swapped
                 }
@@ -128,7 +140,7 @@ struct RequestCommands: View {
             workspace.send(generator: generator, library: library, engine: engine)
         }
         .keyboardShortcut(.return)
-        .disabled(!workspace.canSend(generator: generator, library: library, engine: engine))
+        .disabled(workspace.showsControls || !workspace.canSend(generator: generator, library: library, engine: engine))
         Button(String(localized: "Stop")) { generator.cancel(engine: engine) }
             .keyboardShortcut(".")
             .disabled(!generator.isBusy)

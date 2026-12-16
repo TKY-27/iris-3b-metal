@@ -165,7 +165,15 @@ def make_server(argv: list[str] | None = None) -> LocalServer:
     handler = make_handler(runner)
     if args.no_unload:
         handler = without_unload(handler)
-    return LocalServer(("127.0.0.1", args.port), handler)
+
+    class StandInServer(LocalServer):
+        def server_close(self) -> None:
+            try:
+                super().server_close()
+            finally:
+                runner.close()
+
+    return StandInServer(("127.0.0.1", args.port), handler)
 
 
 def main() -> None:
