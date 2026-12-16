@@ -10,6 +10,8 @@ struct IrisApp: App {
             ContentView()
                 .environment(\.locale, .iris)
                 .environment(delegate.engine)
+                .environment(delegate.models)
+                .environment(delegate.installer)
                 .environment(delegate.library)
                 .environment(delegate.generator)
                 .environment(delegate.workspace)
@@ -38,6 +40,12 @@ struct IrisApp: App {
             CommandGroup(after: .textEditing) {
                 Button(String(localized: "Find Images…")) { delegate.workspace.focusSearch() }
                     .keyboardShortcut("f")
+                Button(String(localized: "Focus Prompt")) { delegate.workspace.focusPrompt() }
+                    .keyboardShortcut("l")
+                Button(String(localized: "Swap Orientation")) {
+                    delegate.workspace.settings.size = delegate.workspace.settings.size.swapped
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
             }
         }
 
@@ -66,6 +74,8 @@ struct IrisApp: App {
                 .environment(\.locale, .iris)
                 .environment(delegate.updates)
                 .environment(delegate.engine)
+                .environment(delegate.models)
+                .environment(delegate.installer)
                 .environment(delegate.library)
                 .environment(delegate.generator)
         }
@@ -78,6 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     @MainActor let engine = EngineController()
+    @MainActor let models = ModelManager()
+    @MainActor let installer = EngineInstaller()
     @MainActor let updates = UpdateChecker(
         defaults: isTestHost ? UserDefaults(suiteName: "IrisTestHost")! : .standard
     )

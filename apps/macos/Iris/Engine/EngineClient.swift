@@ -73,6 +73,18 @@ struct JobStatus: Decodable, Sendable {
     var metadata: GenerationMetadata? = nil
     /// Older engines omit this change counter.
     var revision: Int? = nil
+    /// Model downloads only: "downloading", the model being fetched and its bytes so far.
+    var phase: String? = nil
+    var modelID: String? = nil
+    var bytesDone: Int64? = nil
+    var bytesTotal: Int64? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, step, steps, seconds, error, metadata, revision, phase
+        case modelID = "model_id"
+        case bytesDone = "bytes_done"
+        case bytesTotal = "bytes_total"
+    }
 }
 
 /// Checkpoint provenance accompanying saved generation settings.
@@ -201,6 +213,20 @@ struct EngineClient: Sendable {
             url.append(queryItems: [URLQueryItem(name: "after", value: String(revision)), URLQueryItem(name: "wait", value: String(wait))])
         }
         return try await decode(send(URLRequest(url: url)))
+    }
+
+    /// What the engine has downloaded and could download; 404 on engines before the model hub.
+    func models() async throws -> ModelCatalog {
+        try await decode(get("models"))
+    }
+
+    /// Starts downloading `models` (with what they need) and returns the job id.
+    func download(_ models: [String]) async throws -> String {
+        struct Body: Encodable {
+            let models: [String]
+            let include_dependencies = true
+        }
+        return try await post("models/download", body: JSONEncoder().encode(Body(models: models)), type: "application/json")
     }
 
     func image(of job: String) async throws -> Data {

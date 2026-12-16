@@ -10,6 +10,8 @@ struct GalleryView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let items: [GalleryItem]
     let query: String
+    /// The height of the composer floating over the bottom edge.
+    var bottomInset: CGFloat = 0
     let preview: (URL) -> Void
     @State private var scrollerStyle = NSScroller.preferredScrollerStyle
     @FocusState private var focused: Bool
@@ -23,8 +25,10 @@ struct GalleryView: View {
             grid(Gallery.sections(items))
         } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
             ContentUnavailableView.search(text: query)
+                .padding(.bottom, bottomInset)
         } else {
             EmptyGallery(project: library.project(workspace.project))
+                .padding(.bottom, bottomInset)
         }
     }
 
@@ -60,6 +64,7 @@ struct GalleryView: View {
                     .padding(.vertical, 20)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .contentMargins(.bottom, bottomInset, for: .scrollContent)
                 .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
                     scrollerStyle = NSScroller.preferredScrollerStyle
                 }
@@ -76,6 +81,14 @@ struct GalleryView: View {
                     workspace.selectedEntry = Gallery.neighbor(
                         of: workspace.selectedEntry, in: sections, columns: columns, moving: move
                     )
+                    return .handled
+                }
+                .onKeyPress(KeyEquivalent("r")) {
+                    // a variation: the same prompt and settings with a new seed
+                    guard let item = items.first(where: { $0.id == workspace.selectedEntry }) else { return .ignored }
+                    let actions = actions(for: item)
+                    guard item.entry.isDone, item.entry.request != nil, actions.canRegenerate else { return .ignored }
+                    actions.runAgain(newSeed: true)
                     return .handled
                 }
                 .onKeyPress(.space) {
@@ -99,7 +112,16 @@ struct GalleryView: View {
 
     private func card(_ item: GalleryItem) -> some View {
         let url = library.imageURL(item.id)
-        return GalleryCard(entry: item.entry, isSelected: workspace.selectedEntry == item.id, isFocused: focused)
+        let actions = actions(for: item)
+        return GalleryCard(
+            entry: item.entry, isSelected: workspace.selectedEntry == item.id, isFocused: focused,
+            quickActions: GalleryCard.QuickActions(
+                variation: item.entry.request != nil && actions.canRegenerate ? { actions.runAgain(newSeed: true) } : nil,
+                reuse: item.entry.request.map { request in { workspace.reuse(request) } },
+                copy: actions.copyImage,
+                quickLook: { preview(url) }
+            )
+        )
             .onTapGesture(count: 2) { if item.entry.isDone { preview(url) } }
             // Select immediately while awaiting a double click.
             .simultaneousGesture(TapGesture().onEnded {
