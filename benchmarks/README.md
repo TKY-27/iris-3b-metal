@@ -37,6 +37,7 @@ each session. Measure a fresh baseline before making claims about current code.
 
 | Session | Evidence |
 | --- | --- |
+| v0.7.0 M5 verification (`3925224`) | Unified `MetalIris` Turbo (`6.96–7.04 s` warm repeat, `8.27 s` changed prompt, `9.62–10.10 s` cold at `1024²`; `6.79 s` warm at `1344 × 768`), `0.73–1.24 s` `preadv` Qwen streaming with prefix KV cache, `1.09 s` Turbo / `2.02 s` Original `dit_load` (`0` swapouts), `0 B` unloaded MPS allocation, and 512² FP32 oracle parity (`relative_l2` 0.0569 at step 0 vs 0.0780 upstream BF16). |
 | [v0.6.0 release audit](optimization-2026-10-18.md#independent-release-audit--2026-10-19) | Turbo with real Qwen, Original, CLI startup and exactness checks. Raw audit captures are external. |
 | [v0.5.0 release](release-0.5.0.md) | Original and Turbo, including the rejected FP16 candidate and [raw results](results/2026-10-14-release/) |
 | [October 11](results/2026-10-11/) | Original pipeline and saved-fixture comparisons below. [Historical commands](results/2026-10-11/commands.sh) predate output overwrite protection. |
@@ -106,7 +107,9 @@ See also the [v0.6.0 experiments](optimization-2026-10-18.md#rejected-inconclusi
 | CFG difference reuse or interval (0, 0.95) | Skipped 3–8 unconditional passes and damaged sign text. |
 | Reuse of blocks 2–21 | No cache hits at thresholds 0.01, 0.03 or 0.05 over 10 and 20 steps. |
 | BF16 GELU lookup | Exact for all 65,536 patterns. Timing differences stayed within noise. |
-| Adapter buckets of 64, 128 or 256 tokens | Reduced adapter time from 163 to 38 ms but failed the 1024² velocity check (maximum difference 0.047–0.063). |
-| Asynchronous or windowed DiT loading | Median load time rose from 6.87 to 7.52 s or 6.84 to 7.10 s. |
-| Qwen system-prefix cache | Deferred. Streaming took 1.37–2.55 s, layer compute only 0.16–0.19 s. |
-| Native RMSNorm | Changed BF16 rounding by up to 0.022. The v0.6.0 kernels preserved the reduction. |
+| Adapter buckets of 64, 128 or 256 tokens | Reduced adapter time from 163 to 38 ms but failed the 1024² velocity check (maximum difference 0.047–0.063). Replaced in v0.7.0 by exact pad-equivariant compaction of trailing zero-state pads to `k + 1` tokens. |
+| Asynchronous or windowed mmap DiT loading | Median load time rose from 6.87 to 7.52 s or 6.84 to 7.10 s under unfaulted mmap seeks. Replaced in v0.7.0 by file-offset-sorted `os.preadv` + `F_RDADVISE` with bounded CPU dtype staging (`2.02 s` Original, `1.09 s` Turbo, `0` swapouts). |
+| Qwen system-prefix cache (under mmap streaming) | Deferred in v0.6.0 while mmap streaming took 1.37–2.55 s. Enabled in v0.7.0 alongside 1-blit-per-layer `os.preadv` streaming (`0.73–1.24 s`), matching upstream BF16 bitwise. |
+| Native RMSNorm | Changed BF16 rounding by up to 0.022. The v0.6.0/v0.7.0 fused kernels preserve FP32 reductions. |
+| Single-stream Q+K+V weight packing | Tested in v0.7.0 on M5 (`N=4396, D=2560` BF16): MPS `F.linear` GEMMs were compute-bound (`5.707 ms` split vs `5.714 ms` packed), saving `< 0.01 ms/block` for 230 MB extra weight aliasing. |
+| Separable 1D convolutions for wavelet colour fix | Slower on MPS than 2D depthwise blurs; v0.7.0 instead collapses the two pyramids to `content - _low(content - reference)` in FP32 inference (`10.26 → 4.18 ms`). |

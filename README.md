@@ -25,8 +25,10 @@ encoder one layer at a time and keeps one diffusion model resident.
 You need an Apple Silicon Mac running macOS 15 or later. Testing covered an M5 with 24 GB of
 memory on macOS 27.0.1. macOS 15 and 16 GB Macs remain untested.
 
-**Mac app** — [Install Iris and its matching Python engine](docs/macos-updates.md).
-The release app is ad-hoc signed and unnotarized. Verify the downloads before opening it.
+**Mac app** — [Install Iris](docs/macos-updates.md). The app discovers existing engines
+automatically, includes a one-click engine installer and in-app model downloader, and offers a
+free aspect-ratio Canvas Studio. The release app is ad-hoc signed and unnotarized; verify the
+downloads before opening it.
 
 **Command line** — Use Python 3.11 or later in a virtual environment.
 
@@ -50,8 +52,9 @@ shared [Qwen3-VL-4B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct) 
 | 4× restoration | ~12 GB | `iris-metal upscale photo.jpg` |
 
 Generated images default to `iris.png`, then `iris-2.png`, and so on. Depth writes a PNG and
-NumPy array under `depth/`. Restoration writes to `upscaled/`. See the
-[Python and HTTP examples](docs/api.md) for automation.
+NumPy array under `depth/`. Restoration writes to `upscaled/`. Run `iris-metal doctor` to check
+MPS availability and local model readiness offline. See the [Python and HTTP examples](docs/api.md)
+for automation.
 
 ## Choosing a model
 
@@ -84,11 +87,14 @@ or instruction-based edits.
 
 ## Performance
 
-In the [v0.6.0 release audit](benchmarks/optimization-2026-10-18.md#independent-release-audit--2026-10-19),
-a warm 1024 × 1024 Turbo request on the M5 took a median **9.81 s** with a repeated prompt
-(6 samples) and **14.05 s** with a changed prompt (4 samples). These pipeline times exclude
-HTTP and app storage. The [benchmark guide](benchmarks/README.md) covers measurement limits,
-quality checks and how to establish a new baseline for your checkout.
+On an M5 MacBook Pro (24 GB RAM, macOS 27.2.1, Python 3.14.11, PyTorch 2.14.1, AC power), a
+1024 × 1024 Turbo request through `IrisPipeline` took **6.96–7.04 s** warm with a repeated prompt,
+**8.27 s** warm with a changed prompt (including 0.73–1.24 s streamed Qwen3-VL-4B encoding with
+prefix KV caching), and **9.62–10.10 s** cold from launch (including 1.09–1.17 s checkpoint load).
+Loading the 12 GB FP32 Original checkpoint into mixed GPU precision took **2.02 s** with **0 swapouts**,
+and `pipe.unload()` released MPS allocations to **0 bytes**. These pipeline times exclude HTTP and
+app storage. The [benchmark guide](benchmarks/README.md) covers measurement limits, quality checks
+and how to establish a new baseline for your checkout.
 
 ## Project
 

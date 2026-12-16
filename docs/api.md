@@ -41,8 +41,13 @@ curl -fsS "$base/jobs/$id"
 curl -fsS "$base/jobs/$id/image" -o fox.png
 ```
 
+- Inspect offline model readiness and free disk space with `curl -fsS "$base/models"`, or from
+  the command line with `iris-metal doctor --json`.
+- Queue a cancellable weight download job with
+  `curl -fsS "$base/models/download" -H 'Content-Type: application/json' -d '{"models":["turbo"]}'`
+  and poll `/v1/jobs/<id>` for `phase`, `model_id`, `bytes_done` and `bytes_total`.
 - To wait for a change, request `/v1/jobs/<id>?after=<revision>&wait=5` with the last
-  reported revision. Health reports the maximum wait in seconds.
+  reported revision. Health reports the maximum wait in seconds and generation `constraints`.
 - Cancel a pending or running job with `curl -fsS -X DELETE "$base/jobs/$id"`.
 - Submit a photo with `curl -fsS "$base/depth" --data-binary @photo.jpg` or use
   `/upscale`. Both return a job ID. Brighter depth pixels indicate nearer objects.

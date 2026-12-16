@@ -1,9 +1,28 @@
 # Changelog
 
-## Unreleased
+## [0.7.0](https://github.com/TKY-27/iris-3b-metal/releases/tag/v0.7.0) — 2026-12-16
 
-- Rework MPS memory use, attention and modulation kernels, and streamed text encoding.
-  The [release benchmarks](benchmarks/README.md) predate these changes.
+- Unify BF16 Turbo and Original on `MetalIris`, fusing post-norm gated residuals with next-branch
+  RMSNorm modulation (`gated_residual_norm_modulate_`), pre-allocated `[text | image]` streams,
+  separable 1D pixel positional tables, folded PiT output projections, fused `pixel_mlp_final`
+  unpatchifying, and exact pad-equivariant text adapter compaction. Remove duplicate MPS branches
+  from `src/iris3b/` (−962 net lines).
+- Stream safetensors in file-offset order via `os.preadv` and `F_RDADVISE` with CPU dtype staging
+  (eliminating swapouts during 12 GB Original loads), single-blit per-layer Qwen3-VL uploads, and
+  a CPU-resident causal prefix KV cache.
+- Add `GET /v1/models`, cancellable `POST /v1/models/download` jobs with byte progress and free-space
+  checks, `GET /v1/health` size constraints, `iris-metal doctor [--json]`, strict `Host` and
+  `Content-Length` parsing, single-pyramid FP32 wavelet colour correction, PNG compression level 3,
+  and `O(N)` case-insensitive CLI output reservation.
+- Redesign the macOS app around a floating translucent composer with scrubbable capsule chips,
+  a progress-ring send/stop button, a free aspect-ratio and megapixel Canvas Studio, proportional
+  hover-lift gallery cards, and paused background Metal rendering while generating.
+- Add zero-CLI onboarding to the macOS app: automatic discovery of `~/.local/share/iris-engine-*`,
+  managed environments, package managers and checkouts; automatic free-port selection and moved-venv
+  shebang recovery; a one-click SHA-256-verified engine installer; in-app model readiness and
+  downloads; and a privacy-safe setup prompt for AI coding agents in English and Japanese.
+- Add 27 seeded property-based invariant and historical-bug regression suites
+  (`tests/test_invariants_properties.py`) and enforce CPU fallback kernel offset bounds.
 
 ## [0.6.1](https://github.com/TKY-27/iris-3b-metal/releases/tag/v0.6.1) — 2026-10-19
 
