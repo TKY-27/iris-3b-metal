@@ -52,17 +52,74 @@ final class EngineController {
     private var stopping = false
     private(set) var isRestarting = false
 
-    static let searchPaths = [
-        "~/.local/bin/iris-metal",
-        "/opt/homebrew/bin/iris-metal",
-        "/usr/local/bin/iris-metal",
-    ]
+    /// The virtual environment the in-app installer creates.
+    static func managedEngine(home: String = NSHomeDirectory()) -> URL {
+        URL(fileURLWithPath: home).appending(path: "Library/Application Support/Iris/Engine", directoryHint: .isDirectory)
+    }
 
+    /// Where `iris-metal` is looked for when no location is set, best first: the app's own
+    /// environment, release environments newest first (`~/.local/share/iris-engine-0.6.1`),
+    /// package managers, then development checkouts.
+    static func candidatePaths(home: String = NSHomeDirectory(), fileManager: FileManager = .default) -> [String] {
+        func children(of directory: String) -> [String] {
+            ((try? fileManager.contentsOfDirectory(atPath: directory)) ?? []).sorted()
+        }
+        let share = home + "/.local/share"
+        let releases = children(of: share).filter { $0.hasPrefix("iris-engine") }
+            .sorted { a, b in
+                // newest version first; unversioned folders after every versioned one
+                let prefix = "iris-engine-".count
+                switch (ReleaseVersion(String(a.dropFirst(prefix))), ReleaseVersion(String(b.dropFirst(prefix)))) {
+                case let (va?, vb?): return va != vb ? va > vb : a < b
+                case (.some, nil): return true
+                case (nil, .some): return false
+                case (nil, nil): return a < b
+                }
+            }
+            .map { "\(share)/\($0)/bin/iris-metal" }
+        let pipx = children(of: home + "/.local/pipx/venvs").map { "\(home)/.local/pipx/venvs/\($0)/bin/iris-metal" }
+        let checkouts = ["Projects", "Developer", "src", "code", "Documents/GitHub", ""].map {
+            ($0.isEmpty ? home : "\(home)/\($0)") + "/iris-3b-metal/.venv/bin/iris-metal"
+        }
+        return [managedEngine(home: home).appending(path: "bin/iris-metal").path] + releases
+            + ["\(share)/uv/tools/iris-3b-metal/bin/iris-metal"] + pipx
+            + ["/opt/homebrew/bin/iris-metal", "/usr/local/bin/iris-metal", "\(home)/.local/bin/iris-metal"]
+            + checkouts
+    }
+
+    /// Every installed `iris-metal` found in the usual places, best first.
+    static func discoveredExecutables(home: String = NSHomeDirectory(), fileManager: FileManager = .default) -> [URL] {
+        var seen = Set<String>()
+        return candidatePaths(home: home, fileManager: fileManager)
+            .filter { fileManager.isExecutableFile(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+            .filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
+    }
+
+    /// The location set in Settings, or the best one found. A set location that stopped working
+    /// is not silently replaced; Setup offers the ones found instead.
     func resolvedExecutable() -> URL? {
-        let candidates = executablePath.isEmpty ? Self.searchPaths : [executablePath]
-        return candidates
-            .map { URL(fileURLWithPath: NSString(string: $0).expandingTildeInPath) }
-            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        guard !executablePath.isEmpty else { return Self.discoveredExecutables().first }
+        let url = URL(fileURLWithPath: NSString(string: executablePath).expandingTildeInPath)
+        return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
+    }
+
+    /// Uses `executable` from now on and connects to it.
+    func use(_ executable: URL) async {
+        executablePath = executable.path
+        await restart()
+    }
+
+    /// Looks again for an engine set up outside the app (or by an AI agent) while Iris was in
+    /// the background.
+    func reprobeIfOffline() async {
+        switch state {
+        case .failed, .stopped:
+            guard !isRestarting else { return }
+            await connect()
+        case .starting, .ready:
+            return
+        }
     }
 
     func start() async {
@@ -94,7 +151,9 @@ final class EngineController {
             self.process = nil
         }
         guard let executable = resolvedExecutable() else {
-            state = .failed(String(localized: "Could not find iris-metal. Install it (see the README) or set its location in Settings."))
+            state = .failed(executablePath.isEmpty
+                ? String(localized: "The Iris engine is not installed yet.")
+                : String(localized: "The engine set in Settings was not found: \(executablePath)"))
             return
         }
         launch(executable)

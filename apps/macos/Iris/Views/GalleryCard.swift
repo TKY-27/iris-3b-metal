@@ -1,7 +1,16 @@
 import SwiftUI
 
-/// A result with progress and settings.
+/// A result with progress and settings. Finished images keep their own proportions inside the
+/// square cell; hovering lifts the card and offers its quick actions.
 struct GalleryCard: View {
+    /// Hover actions; nil hides one that does not apply.
+    struct QuickActions {
+        var variation: (() -> Void)?
+        var reuse: (() -> Void)?
+        var copy: (() -> Void)?
+        var quickLook: (() -> Void)?
+    }
+
     @Environment(Library.self) private var library
     @Environment(Generator.self) private var generator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -9,22 +18,14 @@ struct GalleryCard: View {
     let isSelected: Bool
     /// Whether gallery keyboard navigation is active.
     let isFocused: Bool
+    var quickActions = QuickActions()
+    @State private var hovering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
-                .overlay { tile }
-                .background(.quaternary.opacity(0.5))
-                .clipShape(RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous))
-                .overlay {
-                    // Keep selection visible around any image.
-                    if isSelected {
-                        RoundedRectangle(cornerRadius: Theme.tileRadius + 5, style: .continuous)
-                            .strokeBorder(isFocused ? Color.accentColor : Color.secondary, lineWidth: 3)
-                            .padding(-5)
-                    }
-                }
+                .overlay { framedTile }
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.displayTitle)
                     .font(.callout)
@@ -42,16 +43,53 @@ struct GalleryCard: View {
             .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .help(entry.displayTitle)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: entry.outcome)
+        .animation(reduceMotion ? nil : Theme.arrive, value: entry.outcome)
+        .animation(Theme.motion(Theme.press, reduce: reduceMotion), value: hovering)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(entry.displayTitle)
         .accessibilityValue(accessibilityValue)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .modifier(QuickAccessibilityActions(actions: entry.isDone ? quickActions : QuickActions()))
         .onChange(of: entry.outcome) { old, _ in
             guard old == .running else { return }
             AccessibilityNotification.Announcement(entry.isDone ? String(localized: "Image ready") : String(localized: "The request ended")).post()
         }
+    }
+
+    /// The image in its own rounded frame, or a status tile filling the cell.
+    @ViewBuilder private var framedTile: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.tileRadius, style: .continuous)
+        let lifted = hovering && !reduceMotion
+        Group {
+            if entry.isDone {
+                StoredImage(url: library.imageURL(entry.id), maxPixels: 640, aspectRatio: entry.aspectRatio)
+                    .clipShape(shape)
+                    .transition(.modifier(active: BlurReveal(radius: 14, opacity: 0), identity: BlurReveal(radius: 0, opacity: 1)))
+            } else {
+                tile
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.quaternary.opacity(0.5))
+                    .clipShape(shape)
+            }
+        }
+        .overlay {
+            // a hairline edge on every image; a crisp inner stroke marks the selection
+            shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            if isSelected {
+                shape.strokeBorder(isFocused ? Color.accentColor : Color.secondary, lineWidth: 3)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if hovering, entry.isDone {
+                QuickActionBar(actions: quickActions)
+                    .padding(8)
+                    .transition(.opacity.combined(with: .offset(y: 4)))
+            }
+        }
+        .shadow(color: .black.opacity(lifted ? 0.18 : 0), radius: lifted ? 10 : 0, y: lifted ? 5 : 0)
+        .scaleEffect(lifted ? 1.012 : 1)
     }
 
     private var accessibilityValue: String {
@@ -68,8 +106,7 @@ struct GalleryCard: View {
     @ViewBuilder private var tile: some View {
         switch entry.outcome {
         case .done:
-            StoredImage(url: library.imageURL(entry.id), maxPixels: 640, aspectRatio: entry.aspectRatio)
-                .transition(.opacity)
+            EmptyView()
         case .running where generator.active?.entry == entry.id:
             RunningTile(workflow: entry.workflow)
         case .running:
@@ -127,6 +164,67 @@ extension Entry {
                 return String(localized: "This engine does not support \(model.fullTitle). Update the engine in Settings.")
             }
             return String(localized: "Request failed: \(message)")
+        }
+    }
+}
+
+/// Blur and fade for an image arriving: it sharpens into place.
+private struct BlurReveal: ViewModifier {
+    let radius: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content.blur(radius: radius).opacity(opacity)
+    }
+}
+
+/// Frosted buttons over a hovered image.
+private struct QuickActionBar: View {
+    let actions: GalleryCard.QuickActions
+
+    var body: some View {
+        HStack(spacing: 2) {
+            button(String(localized: "Variation (R)"), "arrow.clockwise", actions.variation)
+            button(String(localized: "Reuse Prompt and Settings"), "arrow.uturn.backward", actions.reuse)
+            button(String(localized: "Copy Image"), "doc.on.doc", actions.copy)
+            button(String(localized: "Quick Look (Space)"), "eye", actions.quickLook)
+        }
+        .padding(3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+    }
+
+    @ViewBuilder private func button(_ title: String, _ symbol: String, _ action: (() -> Void)?) -> some View {
+        if let action {
+            Button(action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            .foregroundStyle(.primary)
+            .help(title)
+        }
+    }
+}
+
+/// The hover actions for VoiceOver, which cannot hover.
+private struct QuickAccessibilityActions: ViewModifier {
+    let actions: GalleryCard.QuickActions
+
+    func body(content: Content) -> some View {
+        content.accessibilityActions {
+            if let variation = actions.variation {
+                Button(String(localized: "Generate with New Seed"), action: variation)
+            }
+            if let reuse = actions.reuse {
+                Button(String(localized: "Reuse Prompt and Settings"), action: reuse)
+            }
+            if let copy = actions.copy {
+                Button(String(localized: "Copy Image"), action: copy)
+            }
         }
     }
 }

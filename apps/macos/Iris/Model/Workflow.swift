@@ -103,19 +103,69 @@ struct ImageSize: Hashable, Identifiable, Codable, Sendable {
     ].map { ImageSize(width: $0.0, height: $0.1) }
     static let portrait = landscape.map { ImageSize(width: $0.height, height: $0.width) }
 
-    /// A short ratio such as "3:2"; "≈" marks the nearest common ratio when the exact one is unwieldy.
+    /// A short ratio such as "3:2"; "≈" marks a common ratio within 5 %, and anything else
+    /// is written as a decimal ("3.47:1") so a custom shape is never misnamed.
     var ratioLabel: String {
         let divisor = Self.gcd(width, height)
         let (w, h) = (width / divisor, height / divisor)
         if max(w, h) <= 16 { return "\(w):\(h)" }
         let wide = max(aspectRatio, 1 / aspectRatio)
         let nearest = Self.commonRatios.min { abs($0.value - wide) < abs($1.value - wide) }!
-        let (a, b) = (nearest.w, nearest.h)
-        return width >= height ? "≈\(a):\(b)" : "≈\(b):\(a)"
+        if abs(nearest.value - wide) / wide <= 0.05 {
+            return width >= height ? "≈\(nearest.w):\(nearest.h)" : "≈\(nearest.h):\(nearest.w)"
+        }
+        let decimal = wide.formatted(.number.precision(.fractionLength(0...2)).locale(Locale(identifier: "en_US_POSIX")))
+        return width >= height ? "\(decimal):1" : "1:\(decimal)"
+    }
+
+    /// Megapixels as the engine counts them: 1 MP is 1024 × 1024, the shape Iris-3B was trained at.
+    static let pixelsPerMegapixel = 1_048_576
+    static let sizeMultiple = 16
+    static let minSide = 256
+    static let maxPixels = 2048 * 2048  // `MAX_PIXELS` in `iris_metal.server`
+    static let ratioRange = 0.25...4.0
+    static let megapixelRange = 0.25...4.0
+
+    var megapixels: Double { Double(width * height) / Double(Self.pixelsPerMegapixel) }
+
+    /// The same area turned a quarter: portrait becomes landscape.
+    var swapped: ImageSize { ImageSize(width: height, height: width) }
+
+    /// The size closest to `ratio` (width / height) and `megapixels` that the engine accepts:
+    /// both sides multiples of 16 and at least 256, at most 2048 × 2048 pixels in all.
+    static func fitting(ratio: Double, megapixels: Double) -> ImageSize {
+        let ratio = ratio.isFinite ? ratio.clamped(to: ratioRange) : 1
+        let pixels = (megapixels.isFinite ? megapixels.clamped(to: megapixelRange) : 1) * Double(pixelsPerMegapixel)
+        var width = (pixels * ratio).squareRoot()
+        var height = (pixels / ratio).squareRoot()
+        // grow a sliver that is too thin, keeping the ratio
+        let grow = max(1, Double(minSide) / min(width, height))
+        width *= grow
+        height *= grow
+        func snap(_ side: Double) -> Int {
+            max(minSide, Int((side / Double(sizeMultiple)).rounded()) * sizeMultiple)
+        }
+        var (w, h) = (snap(width), snap(height))
+        while w * h > maxPixels {
+            if w >= h { w -= sizeMultiple } else { h -= sizeMultiple }
+        }
+        return ImageSize(width: w, height: h)
+    }
+
+    /// `width` × `height` typed by hand, snapped to what the engine accepts.
+    static func snapped(width: Int, height: Int) -> ImageSize {
+        func snap(_ side: Int) -> Int {
+            max(minSide, Int((Double(side) / Double(sizeMultiple)).rounded()) * sizeMultiple)
+        }
+        var (w, h) = (snap(width), snap(height))
+        while w * h > maxPixels {
+            if w >= h { w -= sizeMultiple } else { h -= sizeMultiple }
+        }
+        return ImageSize(width: w, height: h)
     }
 
     private static let commonRatios: [(w: Int, h: Int, value: Double)] = [
-        (1, 1), (9, 8), (5, 4), (4, 3), (3, 2), (16, 9), (2, 1), (5, 2), (3, 1), (4, 1),
+        (1, 1), (9, 8), (5, 4), (4, 3), (3, 2), (16, 10), (16, 9), (2, 1), (21, 9), (5, 2), (3, 1), (4, 1),
     ].map { ($0.0, $0.1, Double($0.0) / Double($0.1)) }
 
     private static func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
@@ -293,9 +343,9 @@ struct GenerationSettings: Codable, Equatable, Sendable {
         if let data = defaults.data(forKey: defaultsKey) {
             return (try? JSONDecoder().decode(GenerationSettings.self, from: data)) ?? GenerationSettings()
         }
-        guard let data = defaults.data(forKey: legacyKey),
-              var legacy = try? JSONDecoder().decode(GenerationSettings.self, from: data)
-        else { return GenerationSettings() }
+        // a brand-new install starts on Turbo: four steps, the quickest first image
+        guard let data = defaults.data(forKey: legacyKey) else { return GenerationSettings(model: .turbo) }
+        guard var legacy = try? JSONDecoder().decode(GenerationSettings.self, from: data) else { return GenerationSettings() }
         // the old default was always saved; only a deliberate choice of steps survives
         if legacy.steps == evaluatedSteps { legacy.steps = GenerationSettings().steps }
         return legacy

@@ -7,8 +7,21 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(Library.self) private var library
     @Environment(Workspace.self) private var workspace
+    @Environment(Generator.self) private var generator
+    @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var models
     @State private var previewURL: URL?
+    @State private var composerHeight: CGFloat = 0
     @SceneStorage("showsInspector") private var showsInspector = true
+
+    private var composer: some View {
+        Composer()
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 16)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
+    }
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -18,25 +31,24 @@ struct ContentView: View {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 340)
         } detail: {
-            VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
                 if workspace.showsGallery {
                     IrisCanvas {
-                        GalleryView(items: items, query: workspace.searchText, preview: { previewURL = $0 })
+                        // the gallery scrolls on under the floating composer
+                        GalleryView(items: items, query: workspace.searchText, bottomInset: composerHeight, preview: { previewURL = $0 })
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .id(scope)
                     }
                     .clipped()
-                    Divider()
+                    composer
                 } else {
-                    Spacer(minLength: 0)
-                    GenerationStatus()
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        GenerationStatus()
+                        composer
+                        Spacer(minLength: 0)
+                    }
                 }
-                Composer()
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 12)
-                    .background(.bar)
-                if !workspace.showsGallery { Spacer(minLength: 0) }
             }
             // The column takes the height it is given. Its content's minimum height depends on its
             // width (wrapped notices), and reporting it sends the split view's layout into a loop
@@ -104,6 +116,16 @@ struct ContentView: View {
         }
         .onChange(of: library.projects.map(\.id)) { _, ids in
             if let project = workspace.project, !ids.contains(project) { workspace.selection = .allImages }
+        }
+        .onChange(of: generator.isBusy ? generator.progress.percent : nil, initial: true) { _, percent in
+            NSApp.dockTile.badgeLabel = percent.map { "\($0)%" }
+        }
+        .task(id: engine.state) {
+            if engine.state == .ready { await models.refresh(client: engine.client) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard !AppDelegate.isTestHost else { return }
+            Task { await engine.reprobeIfOffline() }
         }
         .libraryEditing()
         .alert(

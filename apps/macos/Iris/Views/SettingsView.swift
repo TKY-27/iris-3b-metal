@@ -5,7 +5,7 @@ struct SettingsView: View {
         TabView {
             Tab(String(localized: "General"), systemImage: "gearshape") { GeneralSettings() }
             Tab(String(localized: "Engine"), systemImage: "cpu") { EngineSettings() }
-            Tab(String(localized: "Storage"), systemImage: "internaldrive") { StorageSettings() }
+            Tab(String(localized: "Models & Storage"), systemImage: "internaldrive") { StorageSettings() }
         }
         .frame(width: 520)
     }
@@ -47,6 +47,9 @@ private struct EngineSettings: View {
 
     var body: some View {
         Form {
+            if engine.state != .ready, engine.state != .starting {
+                Section { SetupCard(showsSettingsButton: false) }
+            }
             Section {
                 LabeledContent(String(localized: "Status")) { Text(status) }
                 LabeledContent(String(localized: "Engine version"), value: engine.health?.engineVersion ?? String(localized: "Not reported"))
@@ -63,7 +66,7 @@ private struct EngineSettings: View {
                 TextField("Port", value: $port, format: .number.grouping(.never))
                     .help("\(EngineController.portRange.lowerBound)–\(EngineController.portRange.upperBound)")
             } footer: {
-                Text(String(localized: "The Python engine is installed separately. Iris never changes your Python environment. Leave the location empty to search ~/.local/bin and Homebrew."))
+                Text(String(localized: "The Python engine runs separately. Iris never changes your own Python installations; its installer uses a private environment in ~/Library/Application Support/Iris/Engine. Leave the location empty to find the engine automatically."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -104,6 +107,8 @@ private struct EngineSettings: View {
 
 private struct StorageSettings: View {
     @Environment(Library.self) private var library
+    @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var manager
     @State private var models: [ModelCache] = []
     @State private var libraryBytes: Int64?
     @State private var confirmsDelete = false
@@ -111,17 +116,31 @@ private struct StorageSettings: View {
     var body: some View {
         Form {
             Section {
-                if models.isEmpty {
-                    Text(String(localized: "No model weights downloaded yet.")).foregroundStyle(.secondary)
-                }
-                ForEach(models) { model in
-                    LabeledContent(model.name) {
-                        Text(model.bytes, format: .byteCount(style: .file))
-                        Button(String(localized: "Show in Finder")) {
-                            NSWorkspace.shared.activateFileViewerSelecting([model.url])
+                if let catalog = manager.catalog {
+                    ForEach(catalog.models) { ModelRow(model: $0, catalog: catalog) }
+                    if let download = manager.download {
+                        DownloadProgress(download: download)
+                    }
+                    if let free = catalog.freeBytes {
+                        LabeledContent(String(localized: "Free disk space"), value: free.formatted(.byteCount(style: .file)))
+                    }
+                } else {
+                    if models.isEmpty {
+                        Text(String(localized: "No model weights downloaded yet.")).foregroundStyle(.secondary)
+                    }
+                    ForEach(models) { model in
+                        LabeledContent(model.name) {
+                            Text(model.bytes, format: .byteCount(style: .file))
+                            Button(String(localized: "Show in Finder")) {
+                                NSWorkspace.shared.activateFileViewerSelecting([model.url])
+                            }
                         }
                     }
                 }
+                if let problem = manager.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                CopyAgentPromptButton()
             } header: {
                 Text(String(localized: "Models"))
             } footer: {
@@ -149,7 +168,10 @@ private struct StorageSettings: View {
             }
         }
         .formStyle(.grouped)
-        .task { models = await ModelCache.scan() }
+        .task {
+            models = await ModelCache.scan()
+            if engine.state == .ready { await manager.refresh(client: engine.client) }
+        }
         .task(id: library.fileRevision) {
             let bytes = await library.byteCount()
             // a newer scan has taken over
@@ -162,6 +184,50 @@ private struct StorageSettings: View {
             }
         } message: {
             Text(String(localized: "Their prompts and settings are deleted too. Projects are kept, and so are images still being made. This cannot be undone."))
+        }
+    }
+}
+
+/// One model's readiness, with a download and its Hugging Face page.
+private struct ModelRow: View {
+    @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var manager
+    @Environment(\.openURL) private var openURL
+    let model: ModelInfo
+    let catalog: ModelCatalog
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                if model.isInstalled {
+                    HStack(spacing: 4) {
+                        Circle().fill(.green).frame(width: 6, height: 6).accessibilityHidden(true)
+                        Text(String(localized: "Ready"))
+                    }
+                    if let bytes = model.installedBytes {
+                        Text(bytes, format: .byteCount(style: .file)).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(verbatim: "↓ \(catalog.bytesToDownload(for: model.id).formatted(.byteCount(style: .file)))")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Button(String(localized: "Download")) {
+                        manager.startDownload([model.id], client: engine.client)
+                    }
+                    .disabled(manager.download != nil || engine.state != .ready)
+                }
+                if let url = model.url {
+                    Button(String(localized: "Hugging Face ↗")) { openURL(url) }
+                        .buttonStyle(.link)
+                        .help(url.absoluteString)
+                }
+            }
+        } label: {
+            Text(model.displayTitle)
+            if let repo = model.repo {
+                Text(model.revision.map { "\(repo) @ \($0.prefix(7))" } ?? repo)
+                    .font(.caption.monospaced())
+            }
         }
     }
 }

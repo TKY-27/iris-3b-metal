@@ -1,59 +1,86 @@
 import SwiftUI
 
-/// Prompt, attachment and settings for independent requests.
+/// Prompt, attachment and settings for independent requests, on a pill that floats over the
+/// gallery; notices float above it.
 struct Composer: View {
     @Environment(Library.self) private var library
     @Environment(Generator.self) private var generator
     @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var models
     @Environment(Workspace.self) private var workspace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var promptFocused: Bool
     @State private var showsTuning = false
+    @State private var showsStudio = false
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             notices
-            VStack(alignment: .leading, spacing: 10) {
-                if let attachment = workspace.attachment {
-                    AttachmentRow(attachment: attachment)
-                } else {
-                    promptField
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        settingsRow
-                        Spacer(minLength: 8)
-                        generateOrStop
-                    }
-                    VStack(alignment: .leading, spacing: 10) {
-                        settingsRow
-                        HStack { Spacer(); generateOrStop }
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
-            .background(.fieldBackground, in: RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous)
-                    .strokeBorder(promptFocused ? Color.primary.opacity(0.28) : Color(nsColor: .separatorColor), lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous))
+            pill
         }
+        .frame(maxWidth: Theme.pillMaxWidth)
+        .animation(Theme.motion(Theme.arrive, reduce: reduceMotion), value: noticeState)
         .onAppear { promptFocused = workspace.attachment == nil }
         .onChange(of: workspace.promptFocusRequests) { promptFocused = workspace.attachment == nil }
     }
 
     // MARK: - Parts
 
+    private var pill: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let attachment = workspace.attachment {
+                AttachmentRow(attachment: attachment)
+            } else {
+                promptField
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    chips
+                    Spacer(minLength: 8)
+                    sendButton
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) { inputChips }
+                    HStack(spacing: 6) {
+                        if workspace.attachment == nil { tuningChips }
+                        Spacer(minLength: 8)
+                        sendButton
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .floatingSurface(radius: Theme.pillRadius)
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(promptFocused ? 0.45 : 0), lineWidth: 1)
+                .animation(.easeOut(duration: 0.15), value: promptFocused)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
+    }
+
+    /// Notices as floating toasts; each slides in instead of pushing the gallery.
     @ViewBuilder private var notices: some View {
         EngineBanner()
+        if engine.state == .ready, workspace.attachment == nil {
+            ModelToast(model: workspace.settings.model)
+        }
         if library.isReadOnly {
             Notice(String(localized: "This library is read-only; see the message shown at launch."), systemImage: "lock")
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         }
         if let elsewhere = busyElsewhere {
             BusyElsewhere(entry: elsewhere.entry, project: library.project(elsewhere.project))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+    }
+
+    /// What decides which notices show, so their arrival animates.
+    private var noticeState: [String] {
+        [String(describing: engine.state), String(library.isReadOnly), String(busyElsewhere != nil),
+         String(describing: models.isReady(workspace.settings.model)), String(models.download != nil)]
     }
 
     private var promptField: some View {
@@ -88,47 +115,39 @@ struct Composer: View {
         library.project(workspace.project).map { String(localized: "Describe a new image for “\($0.name)”") } ?? String(localized: "Describe a new image")
     }
 
-    private var settingsRow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                inputControls
-                if workspace.attachment == nil { tuningControls }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                inputControls
-                if workspace.attachment == nil { tuningControls }
-            }
-        }
-        .buttonStyle(.borderless)
-        .menuStyle(.button)
-        .menuIndicator(.hidden)
-        .labelStyle(.titleAndIcon)
-        .foregroundStyle(.secondary)
+    @ViewBuilder private var chips: some View {
+        inputChips
+        if workspace.attachment == nil { tuningChips }
     }
 
-    private var inputControls: some View {
-        HStack(spacing: 10) {
-            Button(action: chooseImage) { Label(String(localized: "Add Image…"), systemImage: "photo.badge.plus") }
-                .labelStyle(.iconOnly)
-                .accessibilityLabel(String(localized: "Add Image"))
-                .help(String(localized: "Restore and upscale an image, or estimate its depth"))
-            if workspace.attachment == nil {
-                modelMenu
-                AspectMenu()
-            }
+    @ViewBuilder private var inputChips: some View {
+        Button(action: chooseImage) {
+            Image(systemName: "photo.badge.plus")
+        }
+        .buttonStyle(ChipStyle())
+        .accessibilityLabel(String(localized: "Add Image"))
+        .help(String(localized: "Restore and upscale an image, or estimate its depth"))
+        if workspace.attachment == nil {
+            modelMenu
+            AspectChip(showsStudio: $showsStudio)
         }
     }
 
-    private var tuningControls: some View {
-        HStack(spacing: 10) {
-            Button { showsTuning.toggle() } label: {
-                Label(tuningTitle, systemImage: "slider.horizontal.3")
-            }
-            .help(workspace.settings.model == .turbo ? String(localized: "Seed settings; Turbo always uses four steps") : String(localized: "Steps, guidance, seed and negative prompt"))
-            .accessibilityLabel(String(localized: "Generation settings: \(tuningTitle)"))
-            .popover(isPresented: $showsTuning, arrowEdge: .bottom) { GenerationControls() }
-            CountMenu().labelStyle(.titleOnly)
+    @ViewBuilder private var tuningChips: some View {
+        @Bindable var workspace = workspace
+        Button { showsTuning.toggle() } label: {
+            Label(tuningTitle, systemImage: "slider.horizontal.3")
         }
+        .buttonStyle(ChipStyle(active: showsTuning))
+        .scrubbing(step: stepQuality)
+        .sensoryFeedback(.alignment, trigger: workspace.settings.steps)
+        .help(workspace.settings.model == .turbo ? String(localized: "Seed settings; Turbo always uses four steps") : String(localized: "Steps, guidance, seed and negative prompt. Drag sideways to change the quality."))
+        .accessibilityLabel(String(localized: "Generation settings: \(tuningTitle)"))
+        .accessibilityAdjustableAction { direction in
+            stepQuality(direction == .increment ? 1 : -1)
+        }
+        .popover(isPresented: $showsTuning, arrowEdge: .top) { GenerationControls() }
+        CountChip()
     }
 
     private var modelMenu: some View {
@@ -136,36 +155,71 @@ struct Composer: View {
         return Menu {
             Picker(String(localized: "Model"), selection: $workspace.settings.model) {
                 ForEach(GenerationModel.allCases) { model in
-                    Text(model == .turbo ? String(localized: "Turbo · 4 steps") : String(localized: "Original")).tag(model)
+                    Text(modelItemTitle(model)).tag(model)
                         .disabled(engine.health?.supports(model) != true)
                 }
             }
             .pickerStyle(.inline)
+            let missing = GenerationModel.allCases.filter { models.isReady($0) == false && engine.health?.supports($0) == true }
+            if !missing.isEmpty, models.download == nil {
+                Divider()
+                ForEach(missing) { model in
+                    Button(String(localized: "Download \(model.title) (\(downloadSize(model)))")) {
+                        models.startDownload([model.catalogID], client: engine.client)
+                    }
+                }
+            }
         } label: {
-            Text(workspace.settings.model.title)
+            HStack(spacing: 5) {
+                ReadinessDot(ready: models.isReady(workspace.settings.model), downloading: models.isDownloading(workspace.settings.model))
+                Text(workspace.settings.model.title)
+            }
+            .chip()
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel(String(localized: "Model, \(workspace.settings.model.title)"))
         .help(String(localized: "Original: adjustable steps, prompt adherence and negative prompt. Turbo: the distilled checkpoint generates images in four fixed steps. Each model downloads when first used."))
+    }
+
+    private func modelItemTitle(_ model: GenerationModel) -> String {
+        let name = model == .turbo ? String(localized: "Turbo · 4 steps") : String(localized: "Original")
+        switch models.isReady(model) {
+        case true?: return "\(name)   ● \(String(localized: "Ready"))"
+        case false?: return "\(name)   ↓ \(downloadSize(model))"
+        case nil: return name
+        }
+    }
+
+    private func downloadSize(_ model: GenerationModel) -> String {
+        (models.catalog?.bytesToDownload(for: model.catalogID) ?? 0).formatted(.byteCount(style: .file))
     }
 
     private var tuningTitle: String {
         String(localized: "\(workspace.settings.model == .turbo ? 4 : workspace.settings.steps) steps")
     }
 
-    /// Stop replaces Generate while any request runs.
-    @ViewBuilder private var generateOrStop: some View {
-        if generator.isBusy {
-            Button(String(localized: "Stop")) { generator.cancel(engine: engine) }
-                .keyboardShortcut(".", modifiers: .command)
-                .help(String(localized: "Stop the current request and the rest of its batch (⌘.)"))
-        } else {
-            Button(sendTitle, action: submit)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canSend)
-                .help(sendHelp)
-        }
+    /// Moves Original's quality one preset up or down; Turbo's four steps are fixed.
+    private func stepQuality(_ delta: Int) {
+        guard workspace.settings.model == .original, delta != 0 else { return }
+        let presets = QualityPreset.allCases
+        let current = presets.firstIndex(of: QualityPreset.nearest(to: workspace.settings.steps)) ?? 2
+        workspace.settings.steps = presets[(current + delta).clamped(to: 0...(presets.count - 1))].steps
+    }
+
+    /// One round button: send, morphing into stop with a progress ring while work runs.
+    private var sendButton: some View {
+        SendButton(
+            isBusy: generator.isBusy,
+            fraction: generator.progress.fraction,
+            enabled: canSend,
+            title: generator.isBusy ? String(localized: "Stop") : sendTitle,
+            action: { generator.isBusy ? generator.cancel(engine: engine) : submit() }
+        )
+        .keyboardShortcut(generator.isBusy ? KeyboardShortcut(".", modifiers: .command) : KeyboardShortcut(.return, modifiers: .command))
+        .help(generator.isBusy ? String(localized: "Stop the current request and the rest of its batch (⌘.)") : sendHelp)
     }
 
     // MARK: - State
@@ -216,6 +270,240 @@ struct Composer: View {
         if panel.runModal() == .OK, let url = panel.url {
             workspace.attach(url)
         }
+    }
+}
+
+/// The 32 pt round send button. While work runs it shows stop inside a ring that fills with
+/// the engine's progress (spinning when the engine has not reported steps yet).
+private struct SendButton: View {
+    let isBusy: Bool
+    let fraction: Double?
+    let enabled: Bool
+    let title: String
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(isBusy ? AnyShapeStyle(Color.primary.opacity(0.08)) : enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.12)))
+                Image(systemName: isBusy ? "stop.fill" : "arrow.up")
+                    .font(.system(size: isBusy ? 11 : 14, weight: .bold))
+                    .foregroundStyle(isBusy ? AnyShapeStyle(.primary) : enabled ? AnyShapeStyle(.white) : AnyShapeStyle(.tertiary))
+                    .contentTransition(.symbolEffect(.replace))
+                if isBusy {
+                    ProgressRing(fraction: fraction)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+            }
+            .frame(width: 32, height: 32)
+            .contentShape(Circle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .disabled(!isBusy && !enabled)
+        .animation(Theme.motion(Theme.arrive, reduce: reduceMotion), value: isBusy)
+        .accessibilityLabel(title)
+        .accessibilityValue(isBusy ? fraction.map { "\(Int($0 * 100))%" } ?? "" : "")
+    }
+}
+
+/// A thin ring around the stop button: determinate once steps are known.
+private struct ProgressRing: View {
+    let fraction: Double?
+    @State private var spin = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(Color.primary.opacity(0.1), lineWidth: 2.5)
+            Circle()
+                .trim(from: 0, to: fraction ?? 0.25)
+                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90 + (fraction == nil && spin ? 360 : 0)))
+                .animation(fraction == nil && !reduceMotion ? .linear(duration: 1).repeatForever(autoreverses: false) : .easeOut(duration: 0.25), value: spin)
+                .animation(.easeOut(duration: 0.25), value: fraction)
+        }
+        .padding(1.25)
+        .onAppear { spin = true }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Green when the selected model is on disk, a download arrow when it is not, nothing when
+/// the engine cannot say.
+struct ReadinessDot: View {
+    let ready: Bool?
+    var downloading = false
+
+    var body: some View {
+        if downloading {
+            Image(systemName: "arrow.down.circle").foregroundStyle(.tint).accessibilityHidden(true)
+        } else if let ready {
+            if ready {
+                Circle().fill(.green).frame(width: 6, height: 6).accessibilityHidden(true)
+            } else {
+                Image(systemName: "arrow.down.circle").foregroundStyle(.orange).accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// The shape and resolution of the next image; opens the canvas studio, and scrubs through
+/// common ratios when dragged sideways.
+private struct AspectChip: View {
+    @Environment(Workspace.self) private var workspace
+    @Binding var showsStudio: Bool
+
+    var body: some View {
+        let size = workspace.settings.size
+        Button { showsStudio.toggle() } label: {
+            Label(size.ratioLabel, systemImage: size.aspectRatio > 1.05 ? "rectangle" : size.aspectRatio < 0.95 ? "rectangle.portrait" : "square")
+                .monospacedDigit()
+        }
+        .buttonStyle(ChipStyle(active: showsStudio))
+        .scrubbing { step($0) }
+        .sensoryFeedback(.alignment, trigger: size)
+        .fixedSize()
+        .help(String(localized: "Shape: \(size.label) pixels. Drag sideways to change the ratio."))
+        .accessibilityLabel(String(localized: "Shape, \(size.ratioLabel), \(size.label)"))
+        .accessibilityAdjustableAction { step($0 == .increment ? 1 : -1) }
+        .popover(isPresented: $showsStudio, arrowEdge: .top) { CanvasStudio() }
+    }
+
+    /// The next common ratio wider (positive) or taller (negative), at the same resolution.
+    private func step(_ delta: Int) {
+        let size = workspace.settings.size
+        let detents = CanvasStudio.detents.map(\.ratio)
+        let current = size.aspectRatio
+        let next = delta > 0 ? detents.first { $0 > current * 1.01 } : detents.last { $0 < current / 1.01 }
+        guard let next else { return }
+        workspace.settings.size = .fitting(ratio: next, megapixels: size.megapixels)
+    }
+}
+
+/// How many images the next prompt makes, one after another. A click counts up (wrapping),
+/// a sideways drag scrubs, and the context menu picks directly.
+private struct CountChip: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        Button {
+            workspace.imageCount = workspace.imageCount >= Workspace.imageCountRange.upperBound ? Workspace.imageCountRange.lowerBound : workspace.imageCount + 1
+        } label: {
+            Label(String(localized: "\(workspace.imageCount) images"), systemImage: "square.stack")
+                .monospacedDigit()
+        }
+        .buttonStyle(ChipStyle(active: workspace.imageCount > 1))
+        .scrubbing { change($0) }
+        .sensoryFeedback(.alignment, trigger: workspace.imageCount)
+        .fixedSize()
+        .contextMenu {
+            ForEach(Array(Workspace.imageCountRange), id: \.self) { count in
+                Button(String(localized: "\(count) images")) { workspace.imageCount = count }
+            }
+        }
+        .help(String(localized: "How many images to make from the prompt, one after another, each with its own seed. Click or drag sideways to change."))
+        .accessibilityLabel(String(localized: "Number of images, \(workspace.imageCount)"))
+        .accessibilityAdjustableAction { change($0 == .increment ? 1 : -1) }
+    }
+
+    private func change(_ delta: Int) {
+        workspace.imageCount = (workspace.imageCount + delta).clamped(to: Workspace.imageCountRange)
+    }
+}
+
+/// Offered when the selected model's weights are not on disk yet: download in the app, open
+/// the model's page, or hand the setup to an AI agent. Shows progress while downloading.
+private struct ModelToast: View {
+    @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var models
+    let model: GenerationModel
+
+    var body: some View {
+        if let download = models.download {
+            DownloadProgress(download: download)
+                .toast()
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if models.isReady(model) == false, engine.health?.supports(model) == true {
+            ModelDownloadOffer(model: model)
+                .toast()
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let problem = models.problem {
+            HStack(spacing: 8) {
+                Label(problem, systemImage: "exclamationmark.triangle").lineLimit(2)
+                Spacer(minLength: 0)
+                Button(String(localized: "Dismiss")) { models.problem = nil }.buttonStyle(.link)
+            }
+            .toast()
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+/// "Turbo is not downloaded yet (6.0 GB)" with the three ways to get it.
+struct ModelDownloadOffer: View {
+    @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var models
+    @Environment(\.openURL) private var openURL
+    let model: GenerationModel
+
+    var body: some View {
+        let size = (models.catalog?.bytesToDownload(for: model.catalogID) ?? 0).formatted(.byteCount(style: .file))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) { message(size); Spacer(minLength: 4); actions }
+            VStack(alignment: .leading, spacing: 8) { message(size); HStack(spacing: 10) { actions } }
+        }
+    }
+
+    private func message(_ size: String) -> some View {
+        Label(String(localized: "\(model.fullTitle) is not downloaded yet (\(size)). It also downloads on first use."), systemImage: "arrow.down.circle")
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button(String(localized: "Download in App")) {
+            models.startDownload([model.catalogID], client: engine.client)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        if let url = models.info(model)?.url {
+            Button(String(localized: "Hugging Face ↗")) { openURL(url) }
+                .buttonStyle(.link)
+                .help(url.absoluteString)
+        }
+        CopyAgentPromptButton(compact: true)
+    }
+}
+
+/// Bytes downloaded of the running model download, with Cancel.
+struct DownloadProgress: View {
+    @Environment(EngineController.self) private var engine
+    @Environment(ModelManager.self) private var models
+    let download: ModelManager.Download
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(String(localized: "Downloading \(title)"))
+                ProgressView(value: download.fraction)
+                    .progressViewStyle(.linear)
+                    .accessibilityValue(detail)
+                Text(detail).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Button(String(localized: "Cancel")) { models.cancelDownload(client: engine.client) }
+                .controlSize(.small)
+        }
+    }
+
+    private var title: String {
+        let id = download.modelID ?? download.models.first ?? ""
+        return models.catalog?.model(id)?.displayTitle ?? id
+    }
+
+    private var detail: String {
+        guard download.bytesTotal > 0 else { return String(localized: "Preparing…") }
+        return String(localized: "\(download.bytesDone.formatted(.byteCount(style: .file))) of \(download.bytesTotal.formatted(.byteCount(style: .file)))")
     }
 }
 
@@ -272,66 +560,6 @@ private struct AttachmentRow: View {
     }
 }
 
-/// The size of the next image, by shape.
-private struct AspectMenu: View {
-    @Environment(Workspace.self) private var workspace
-
-    var body: some View {
-        let size = workspace.settings.size
-        Menu {
-            item(.square, name: String(localized: "Square"))
-            item(.landscape16x9)
-            item(.portrait9x16)
-            Menu(String(localized: "More sizes")) {
-                Section(String(localized: "Landscape")) { ForEach(ImageSize.landscape) { item($0) } }
-                Section(String(localized: "Portrait")) { ForEach(ImageSize.portrait) { item($0) } }
-            }
-        } label: {
-            Label(size.ratioLabel, systemImage: size.aspectRatio > 1.05 ? "rectangle" : size.aspectRatio < 0.95 ? "rectangle.portrait" : "square")
-                .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)  // drawn by SwiftUI, so it takes the row's secondary color like the buttons
-        .fixedSize()
-        .help(String(localized: "Shape: \(size.label) pixels"))
-        .accessibilityLabel(String(localized: "Shape, \(size.ratioLabel), \(size.label)"))
-    }
-
-    private func item(_ size: ImageSize, name: String? = nil) -> some View {
-        Toggle(isOn: Binding(get: { workspace.settings.size == size }, set: { if $0 { workspace.settings.size = size } })) {
-            Text("\(name ?? size.ratioLabel)   \(size.label)")
-        }
-    }
-}
-
-/// How many images the next prompt makes, one after another.
-private struct CountMenu: View {
-    @Environment(Workspace.self) private var workspace
-
-    var body: some View {
-        @Bindable var workspace = workspace
-        Menu {
-            Picker(String(localized: "Images"), selection: $workspace.imageCount) {
-                ForEach(Array(Workspace.imageCountRange), id: \.self) { count in
-                    Text(String(localized: "\(count) images")).tag(count)
-                }
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-        } label: {
-            Label(title, systemImage: "square.stack")
-                .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help(String(localized: "How many images to make from the prompt, one after another, each with its own seed"))
-        .accessibilityLabel(String(localized: "Number of images, \(workspace.imageCount)"))
-    }
-
-    private var title: String {
-        String(localized: "\(workspace.imageCount) images")
-    }
-}
-
 /// Reveal running work outside this gallery scope.
 private struct BusyElsewhere: View {
     @Environment(Library.self) private var library
@@ -347,10 +575,8 @@ private struct BusyElsewhere: View {
             Button(String(localized: "Show")) { workspace.reveal(entry, library: library) }
                 .buttonStyle(.link)
         }
-        .font(.callout)
         .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 4)
+        .toast()
     }
 }
 
@@ -365,14 +591,21 @@ struct Notice: View {
 
     var body: some View {
         Label(text, systemImage: systemImage)
-            .font(.callout)
             .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
+            .toast()
     }
 }
 
 extension View {
+    /// A notice floating above the composer.
+    func toast() -> some View {
+        font(.callout)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .floatingSurface(radius: 14)
+    }
+
     /// Attach dropped images for processing.
     func acceptsImageDrops() -> some View { modifier(ImageDrop()) }
 }
