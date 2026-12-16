@@ -59,6 +59,20 @@ def linear(x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
     return F.linear(x.to(layer.weight.dtype), layer.weight, layer.bias)
 
 
+def _linear_into(x: torch.Tensor, layer: nn.Linear, dst: torch.Tensor) -> None:
+    """Write ``linear(x, layer)`` into ``dst`` without an intermediate buffer when eligible."""
+    if (
+        layer.bias is None
+        and x.shape[0] == 1
+        and dst.shape[0] == 1
+        and dst.dtype == layer.weight.dtype
+        and dst[0].is_contiguous()
+    ):
+        torch.mm(x[0].to(layer.weight.dtype), layer.weight.t(), out=dst[0])
+        return
+    dst.copy_(linear(x, layer))
+
+
 def swiglu(x: torch.Tensor, mlp: nn.Module) -> torch.Tensor:
     return linear(silu_mul_(linear(x, mlp.w1), linear(x, mlp.w3)), mlp.w2)
 
@@ -395,7 +409,7 @@ class MetalIris:
         self._heads_nhd(
             linear(hy, attn.k_proj_y), attn.k_norm_y, rope, attn.num_kv_heads, out=k, offset=0, cis_offset=0
         )
-        v[:, :n_text].copy_(linear(hy, attn.v_proj_y))
+        _linear_into(hy, attn.v_proj_y, v[:, :n_text])
 
         if shared_image:
             hx1 = self._norm_modulate(x[:1], block.norm_x1, xs1[:1], xc1[:1])
@@ -419,7 +433,8 @@ class MetalIris:
             )
             q[1, n_text:].copy_(q[0, n_text:])
             k[1, n_text:].copy_(k[0, n_text:])
-            v[:, n_text:].copy_(linear(hx1, attn.v_proj_x))
+            _linear_into(hx1, attn.v_proj_x, v[:1, n_text:])
+            v[1, n_text:].copy_(v[0, n_text:])
             gate_x_logits = linear(hx1, block.attn_gate_x).repeat(2, 1, 1)
         else:
             hx = self._norm_modulate(x, block.norm_x1, xs1, xc1)
@@ -441,7 +456,7 @@ class MetalIris:
                 offset=n_text,
                 cis_offset=n_text,
             )
-            v[:, n_text:].copy_(linear(hx, attn.v_proj_x))
+            _linear_into(hx, attn.v_proj_x, v[:, n_text:])
             gate_x_logits = linear(hx, block.attn_gate_x)
 
         out = self._sdpa(q, k, v)

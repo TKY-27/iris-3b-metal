@@ -28,7 +28,7 @@ The ``float*`` kernel arguments (norm gains, rotary tables, modulation) must
 be FP32; the wrappers check this, since a BF16 gain would be misread silently.
 """
 
-from functools import cache, lru_cache
+from functools import cache
 
 import torch
 
@@ -962,15 +962,35 @@ def gated_attn_transpose_(
 PIXEL_WIDTH, PIXEL_HIDDEN = 16, 64
 
 
-@lru_cache(maxsize=16)
-def _pixel_pos_1d(length: int, device_str: str) -> torch.Tensor:
-    """Separable 1D sincos table ``[length, 8]`` BF16 matching ``sincos_pos_embed_2d(16, H, W)``."""
+def _pixel_pos_1d(
+    length: int, device: torch.device | str, embedder: torch.nn.Module | None = None
+) -> torch.Tensor:
+    """Separable 1D sincos table ``[length, 8]`` BF16 matching ``sincos_pos_embed_2d(16, H, W)``.
+
+    Cached on ``embedder`` rather than at module scope so unloading the model frees all MPS buffers.
+    """
+    store: dict[tuple[int, str], torch.Tensor] | None = None
+    if embedder is not None:
+        store = getattr(embedder, "_pos_1d_cache", None)
+        if store is None:
+            store = {}
+            embedder._pos_1d_cache = store
+        key = (length, str(device))
+        cached = store.get(key)
+        if cached is not None:
+            store[key] = store.pop(key)
+            return cached
+        while len(store) >= 8:
+            del store[next(iter(store))]
     half = PIXEL_WIDTH // 4  # 4 sin + 4 cos = 8 channels per axis
     omega = 1.0 / (10000.0 ** (torch.arange(half, dtype=torch.float64) / float(half)))
     pos = torch.arange(length, dtype=torch.float32).double()
     angles = torch.outer(pos, omega)
     table = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1).float()
-    return table.to(device=torch.device(device_str), dtype=torch.bfloat16).contiguous()
+    res = table.to(device=torch.device(device), dtype=torch.bfloat16).contiguous()
+    if store is not None:
+        store[(length, str(device))] = res
+    return res
 
 
 def pixel_rms_norm(pixels: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -1022,9 +1042,8 @@ def pixel_embed_norm(
     normed = torch.empty(shape, device=x.device, dtype=torch.bfloat16)
     has_pos = 1 if embedder.abs_pos_embed else 0
     if has_pos:
-        dev = str(x.device)
-        pos_w = _pixel_pos_1d(width, dev)
-        pos_h = _pixel_pos_1d(height, dev)
+        pos_w = _pixel_pos_1d(width, x.device, embedder)
+        pos_h = _pixel_pos_1d(height, x.device, embedder)
     else:
         pos_w = pos_h = torch.empty(4, device=x.device, dtype=torch.bfloat16)
     total = batch * height * width
