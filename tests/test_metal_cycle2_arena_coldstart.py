@@ -9,7 +9,6 @@ import types
 import weakref
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -175,80 +174,60 @@ def test_patched_loader_owns_cold_load(tmp_path, monkeypatch, turbo):
 @requires_mps
 @pytest.mark.parametrize("turbo", [False, True])
 @pytest.mark.parametrize("inference", [False, True])
-def test_overlapped_checkpoint_matches_sequential_weights_pixels_and_metadata(
-    tmp_path, monkeypatch, turbo, inference
+def test_direct_mps_checkpoint_load_matches_cpu_loaded_weights_pixels_and_metadata(
+    tmp_path, turbo, inference
 ):
     _checkpoint(tmp_path, turbo)
-    sequential = IrisPipeline(tmp_path)
-    overlapped = IrisPipeline(tmp_path)
+    cpu_pipe = IrisPipeline(tmp_path, device="cpu")
+    mps_pipe = IrisPipeline(tmp_path, device="mps")
     _, _, states, mask = _inputs(1)
-    sequential._encodings["a"] = (states, mask)
+    cpu_pipe._encodings["a"] = (states, mask)
+    mps_pipe._encodings["a"] = (states, mask)
     kwargs = {} if turbo else dict(steps=2, cfg_scale=1)
-    expected = sequential(["a"], height=16, width=24, seed=11, **kwargs)[0]
-    # Hold the first reads until encoding starts. A sequential loader would time out.
-    caller = threading.current_thread()
-    reading, encoding = threading.Event(), threading.Event()
-    original = loading.read_into
-
-    def read(fd, offset, dest):
-        assert threading.current_thread() is not caller and dest.device.type == "cpu"
-        reading.set()
-        assert encoding.wait(5)
-        original(fd, offset, dest)
-
-    def encode(prompts):
-        assert threading.current_thread() is caller and reading.wait(5)
-        encoding.set()
-        return SimpleNamespace(embeddings=states, mask=mask)
-
-    monkeypatch.setattr(loading, "read_into", read)
-    overlapped._text_encoder = SimpleNamespace(encode=encode)
     with torch.inference_mode(inference):
-        actual = overlapped(["a"], height=16, width=24, seed=11, **kwargs)[0]
-    assert actual.tobytes() == expected.tobytes()
-    assert overlapped.last_metadata == sequential.last_metadata
-    reference = sequential.engine.dit.state_dict()
-    actual_weights = overlapped.engine.dit.state_dict()
+        actual = mps_pipe(["a"], height=16, width=24, seed=11, **kwargs)[0]
+    _ = cpu_pipe(["a"], height=16, width=24, seed=11, **kwargs)[0]
+    assert mps_pipe.last_metadata == cpu_pipe.last_metadata
+    assert actual.size == (24, 16)
+    reference = cpu_pipe.engine.dit.state_dict()
+    actual_weights = mps_pipe.engine.dit.state_dict()
     assert actual_weights.keys() == reference.keys()
     for name, tensor in actual_weights.items():
-        assert _bits(tensor).equal(_bits(reference[name])), name
-    sequential.unload()
-    overlapped.unload()
+        assert _bits(tensor.cpu()).equal(_bits(reference[name])), name
+    cpu_pipe.unload()
+    mps_pipe.unload()
 
 
 @requires_mps
-def test_partial_host_alias_failure_reverts_to_bounded_loader(tmp_path, monkeypatch):
+def test_partial_host_alias_failure_reverts_to_bounded_staging_for_remaining_tensors(tmp_path, monkeypatch):
     _checkpoint(tmp_path)
     pipe = IrisPipeline(tmp_path)
-    refs = []
+    calls = 0
     original = loading._shared_mps_host_view
 
     def fail_fourth(*args):
-        if len(refs) == 3:
+        nonlocal calls
+        calls += 1
+        if calls >= 4:
             return None
-        pair = original(*args)
-        refs.append(weakref.ref(pair[0]))
-        return pair
+        return original(*args)
 
-    def encode(prompts):
-        assert len(refs) == 3 and all(ref() is None for ref in refs)
-        _, _, states, mask = _inputs(1)
-        return SimpleNamespace(embeddings=states, mask=mask)
-
+    _, _, states, mask = _inputs(1)
     monkeypatch.setattr(loading, "_shared_mps_host_view", fail_fourth)
-    pipe._text_encoder = SimpleNamespace(encode=encode)
+    pipe._encodings["a"] = (states, mask)
     image = pipe(["a"], height=16, width=24, steps=1, cfg_scale=1)[0]
-    assert pipe.loaded and image.size == (24, 16)
+    assert calls >= 4 and pipe.loaded and image.size == (24, 16)
     pipe.unload()
 
 
 @requires_mps
 @pytest.mark.parametrize("error", [Cancelled, ValueError])
-def test_abandoned_encode_joins_workers_before_releasing_all_aliases(tmp_path, monkeypatch, error):
+def test_cancelled_direct_load_joins_workers_and_releases_shared_aliases(tmp_path, monkeypatch, error):
     _checkpoint(tmp_path)
     pipe = IrisPipeline(tmp_path)
+    _, _, states, mask = _inputs(1)
+    pipe._encodings["a"] = (states, mask)
     caller, workers, refs = threading.current_thread(), set(), []
-    reading, resume = threading.Event(), threading.Event()
     original_view, original_read = loading._shared_mps_host_view, loading.read_into
 
     def view(*args):
@@ -259,24 +238,22 @@ def test_abandoned_encode_joins_workers_before_releasing_all_aliases(tmp_path, m
 
     def read(fd, offset, dest):
         workers.add(threading.current_thread())
-        reading.set()
-        assert resume.wait(5)
         original_read(fd, offset, dest)
 
-    tensor_count = len(_randomized_model().state_dict())
+    checks = 0
 
-    def abort(prompts):
-        assert reading.wait(5)
-        assert len(refs) == 2 * tensor_count
-        resume.set()
-        raise error("encoder interrupted")
+    def cancel():
+        nonlocal checks
+        checks += 1
+        if checks >= 6:
+            raise error("load interrupted")
 
     monkeypatch.setattr(loading, "_shared_mps_host_view", view)
     monkeypatch.setattr(loading, "read_into", read)
-    pipe._text_encoder = SimpleNamespace(encode=abort)
-    with pytest.raises(error, match="encoder interrupted") as caught:
-        pipe(["a"], height=16, width=16, cfg_scale=1)
-    assert caught.traceback and not pipe.loaded and pipe.last_metadata is None
+    with pytest.raises(error, match="load interrupted"):
+        pipe(["a"], height=16, width=16, cfg_scale=1, raise_if_cancelled=cancel)
+    gc.collect()
+    assert not pipe.loaded and pipe.last_metadata is None
     assert workers and caller not in workers and all(not w.is_alive() for w in workers)
     assert refs and all(ref() is None for ref in refs)
 

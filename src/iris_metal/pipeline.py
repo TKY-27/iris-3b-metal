@@ -13,7 +13,7 @@ from PIL import Image
 from iris3b.flow.solver import FlowDPMSolver
 from iris3b.models.dit import IrisDiT
 from iris3b.sampling import generate_few_step
-from iris_metal.loading import begin_async_load_dit, load_config, load_dit
+from iris_metal.loading import load_config, load_dit
 from iris_metal.model import MetalIris, require_finite
 from iris_metal.text import StreamingQwen3VLEncoder
 from iris_metal.turbo import (
@@ -26,9 +26,6 @@ from iris_metal.turbo import (
 )
 
 Encoding = tuple[torch.Tensor, torch.Tensor]  # (states, mask)
-
-
-_ORIG_LOAD_DIT = load_dit
 
 
 class _Entry(tuple):
@@ -217,19 +214,9 @@ class IrisPipeline:
         return self._engine
 
     def _prepare(self, texts: list[str], **cancel):
-        if (
-            self._engine is None
-            and self.device.type == "mps"
-            and (load_dit is _ORIG_LOAD_DIT or getattr(load_dit, "_wraps_orig_load_dit", False))
-            and any(text not in self._encodings for text in texts)
-        ):
-            dtype = torch.bfloat16 if self.model == "turbo" else torch.float16
-            with begin_async_load_dit(self.checkpoint, self.cfg, self.device, dtype, **cancel) as finish:
-                encodings = self.encode(texts, **cancel)
-                if finish is not None:
-                    self._engine = self._make_engine(finish())
-        else:
-            encodings = self.encode(texts, **cancel)
+        # Run Qwen before DiT loading so Qwen's streaming buffers are freed first
+        # and concurrent 8-thread NVMe preadv contention (+1.5 s on M5) is avoided.
+        encodings = self.encode(texts, **cancel)
         return encodings, self._load(**cancel)
 
     def encode(self, texts: list[str], **cancel) -> list[Encoding]:
