@@ -1,6 +1,9 @@
 """Load a released Iris-3B checkpoint directory for Apple GPU inference."""
 
+import math
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -10,6 +13,9 @@ from torch import nn
 
 from iris3b.config import Config, inference_config
 from iris3b.models.dit import IrisDiT
+
+_PREFETCH_TENSORS = 8
+_STAGING_BYTES = 256 << 20
 
 
 def load_config(checkpoint: str | Path, overrides: list[str] | None = None) -> Config:
@@ -49,22 +55,58 @@ def load_weights(
 
     Linear weights and biases are stored as ``linear_dtypes(model, dtype)``
     says; everything else (norm gains, adaLN biases, position tables) stays
-    FP32. Tensors are converted one at a time, so the FP32 checkpoint is never
-    resident. ``raise_if_cancelled`` runs before each tensor is read.
+    FP32. Cast on CPU before upload. On MPS, bound lookahead by both tensor
+    count and converted bytes (a single larger tensor is staged alone).
+    Cancellation and device operations stay on the calling thread.
     """
     linear = linear_dtypes(model, dtype)
     state = {}
     with safe_open(str(path), framework="pt", device="cpu") as reader:
         keys = reader.keys()
-        for key in keys:
-            if raise_if_cancelled is not None:
-                raise_if_cancelled()
-            state[key] = reader.get_tensor(key).to(device).to(linear.get(key, torch.float32))
+
+        def read(key: str) -> torch.Tensor:
+            tensor = reader.get_tensor(key)
+            target = linear.get(key, torch.float32)
+            return tensor if tensor.dtype == target else tensor.to(target)
+
+        if device.type != "mps":
+            for key in keys:
+                if raise_if_cancelled is not None:
+                    raise_if_cancelled()
+                state[key] = read(key).to(device)
+        else:
+            pending = deque()
+            staged = 0
+            index = 0
+            pool = ThreadPoolExecutor(max_workers=4)
+            try:
+                for key in keys:
+                    if raise_if_cancelled is not None:
+                        raise_if_cancelled()
+                    while index < len(keys) and len(pending) < _PREFETCH_TENSORS:
+                        name = keys[index]
+                        shape = reader.get_slice(name).get_shape()
+                        size = math.prod(shape) * linear.get(name, torch.float32).itemsize
+                        if pending and staged + size > _STAGING_BYTES:
+                            break
+                        pending.append((pool.submit(read, name), size))
+                        staged += size
+                        index += 1
+                    future, size = pending.popleft()
+                    state[key] = future.result().to(device)
+                    staged -= size
+                    del future
+                if raise_if_cancelled is not None:
+                    raise_if_cancelled()
+            except BaseException:
+                # A retained cancellation traceback must not pin a partial model.
+                state.clear()
+                raise
+            finally:
+                pool.shutdown(cancel_futures=True)
+                pending.clear()
     model.load_state_dict(state, strict=True, assign=True)
     del state
-    if device.type == "mps" and dtype != torch.float32:
-        # Reclaim freed FP32 staging buffers accumulated during GPU casts.
-        torch.mps.empty_cache()
     return model.eval().requires_grad_(False)
 
 

@@ -8,6 +8,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import BinaryIO
 
@@ -100,18 +101,31 @@ def finite_float(text: str) -> float:
     return value
 
 
-def first_free(name: Callable[[int], Path], taken: set[str], extensions: tuple[str, ...] = ()) -> Path:
-    """``name(1)``, ``name(2)``, ...: the first path that is neither chosen earlier in this run nor
-    on disk, together with its ``extensions`` siblings. Names compare case-insensitively, as on APFS."""
-    n = 1
-    while True:
-        path = name(n)
+class _OutputNames:
+    """One directory snapshot plus names reserved by the current batch."""
+
+    def __init__(self, parent: Path):
+        try:
+            self.taken = {entry.casefold() for entry in os.listdir(parent)}
+        except FileNotFoundError:
+            self.taken = set()
+        self.next_index: dict[str, int] = {}
+
+    def reserve(self, path: Path, extensions: tuple[str, ...]) -> bool:
         family = [path, *(path.with_suffix(ext) for ext in extensions)]
-        # lexists: a dangling symlink also takes the name (exclusive create would fail on it)
-        if not any(str(p).casefold() in taken or os.path.lexists(p) for p in family):
-            taken.update(str(p).casefold() for p in family)
-            return path
-        n += 1
+        # Also check exact paths created since the snapshot, including dangling symlinks.
+        if any(p.name.casefold() in self.taken or os.path.lexists(p) for p in family):
+            return False
+        self.taken.update(p.name.casefold() for p in family)
+        return True
+
+    def first_free(self, name: Callable[[int], Path], extensions: tuple[str, ...] = ()) -> Path:
+        base = name(1).name.casefold()
+        n = self.next_index.get(base, 1)
+        while not self.reserve(path := name(n), extensions):
+            n += 1
+        self.next_index[base] = n + 1
+        return path
 
 
 def numbered(output: Path) -> Callable[[int], Path]:
@@ -129,16 +143,20 @@ def save_new(
 ) -> Path:
     """Writes ``path`` only if it does not exist, at the moment of writing; when another run
     took the name meanwhile, the next free one. Returns where the file went."""
-    while True:
-        try:
-            with open(path, "xb") as file:
-                write(file)
-            return path
-        except FileExistsError:
-            taken = path
-            path = first_free(name, set(), extensions)
-            if path == taken:  # cannot happen with lexists; never spin
-                raise
+    # Generation can take minutes. Recheck case variants and sidecars before
+    # opening, and still use exclusive creation for concurrent writers.
+    names = _OutputNames(path.parent)
+    if not names.reserve(path, extensions):
+        path = names.first_free(name, extensions)
+    with ExitStack() as stack:
+        while True:
+            try:
+                file = stack.enter_context(open(path, "xb"))
+                break
+            except FileExistsError:
+                path = names.first_free(name, extensions)
+        write(file)
+    return path
 
 
 def output_paths(output: Path, count: int, overwrite: bool) -> list[Path]:
@@ -148,15 +166,15 @@ def output_paths(output: Path, count: int, overwrite: bool) -> list[Path]:
     name = numbered(output)
     if overwrite:
         return [name(n) for n in range(1, count + 1)]
-    taken: set[str] = set()
-    return [first_free(name, taken) for _ in range(count)]
+    names = _OutputNames(output.parent)
+    return [names.first_free(name) for _ in range(count)]
 
 
 def task_outputs(inputs: list[Path], out: Path, suffix: str, extensions: tuple[str, ...] = ()) -> list[Path]:
     """``<out>/<stem><suffix>.png`` per input, numbered ``<stem>-2<suffix>.png``, ... where inputs
     share a stem (``a/photo.jpg``, ``b/photo.jpg``) or an earlier run's output is in the way."""
-    taken: set[str] = set()
-    return [first_free(task_name(out, path.stem, suffix), taken, extensions) for path in inputs]
+    names = _OutputNames(out)
+    return [names.first_free(task_name(out, path.stem, suffix), extensions) for path in inputs]
 
 
 def check_readable(path: Path) -> Image.Image:

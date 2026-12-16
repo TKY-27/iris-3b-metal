@@ -78,6 +78,39 @@ def test_default_outputs_never_replace_an_earlier_image(tmp_path):
     assert names == ["iris-2.png", "iris-4.png", "iris-5.png"]
 
 
+def test_output_planning_on_a_case_sensitive_volume_scans_once(tmp_path, monkeypatch):
+    (tmp_path / "IRIS-3.png").touch()
+    (tmp_path / "Iris-4.PNG").symlink_to(tmp_path / "missing")
+    entries = cli.os.listdir(tmp_path)
+    scans, probes = [], []
+
+    def listdir(parent):
+        scans.append(parent)
+        return entries
+
+    def exact_case(path):
+        probes.append(path)
+        return path.name in entries
+
+    monkeypatch.setattr(cli.os, "listdir", listdir)
+    monkeypatch.setattr(cli.os.path, "lexists", exact_case)
+    paths = cli.output_paths(tmp_path / "iris.png", 100, overwrite=False)
+    assert [p.name for p in paths] == ["iris.png", "iris-2.png", *(f"iris-{n}.png" for n in range(5, 103))]
+    assert scans == [tmp_path]
+    assert len(probes) <= 102
+
+
+def test_case_variant_sidecar_created_during_generation_reserves_the_pair(tmp_path, monkeypatch):
+    name = cli.task_name(tmp_path, "photo", "_depth")
+    planned = cli.task_outputs([Path("photo.jpg")], tmp_path, "_depth", (".npy",))[0]
+    (tmp_path / "PHOTO_DEPTH.NPY").symlink_to(tmp_path / "missing")
+    monkeypatch.setattr(cli.os.path, "lexists", lambda p: p.name in cli.os.listdir(p.parent))
+    saved = cli.save_new(planned, lambda f: f.write(b"new"), name, (".npy",))
+    assert saved == name(2)
+    assert not planned.exists()
+    assert saved.read_bytes() == b"new"
+
+
 def test_an_explicit_output_is_used_as_given(tmp_path):
     (tmp_path / "fox.png").write_bytes(b"earlier")
     assert cli.output_paths(tmp_path / "fox.png", 1, overwrite=True) == [tmp_path / "fox.png"]

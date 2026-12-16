@@ -117,6 +117,33 @@ def test_color_fix_matches_the_full_pyramid_bitwise(device, size):
     assert actual.cpu().view(torch.int32).equal(expected.cpu().view(torch.int32))
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
+@torch.inference_mode()
+def test_inference_color_fix_uses_one_pyramid_within_fp32_tolerance(device):
+    from iris3b.downstream.restoration import wavelet_color_fix
+
+    gen = torch.Generator().manual_seed(3)
+    content, reference = (torch.rand(1, 3, 127, 192, generator=gen).to(device) for _ in range(2))
+    content[..., 0, :] = -0.25
+    reference[..., -1, :] = 1.25
+    expected = _split_reference(content)[0] + _split_reference(reference)[1]
+    actual = wavelet_color_fix(content, reference)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+    assert torch.equal(actual, content - _split_reference(content - reference)[1])
+
+
+def test_color_fix_preserves_pyramid_gradients():
+    from iris3b.downstream.restoration import wavelet_color_fix
+
+    images = [torch.rand(1, 3, 19, 21, requires_grad=True) for _ in range(2)]
+    expected = _split_reference(images[0])[0] + _split_reference(images[1])[1]
+    actual = wavelet_color_fix(*images)
+    grad = torch.randn_like(actual)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, images, grad), torch.autograd.grad(expected, images, grad), rtol=0, atol=0
+    )
+
+
 def test_task_engines_stay_on_their_load_device(tmp_path):
     (tmp_path / "depth").mkdir()
     (tmp_path / "up").mkdir()
