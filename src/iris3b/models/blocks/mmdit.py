@@ -10,12 +10,8 @@ import torch
 from torch import nn
 
 from iris3b.nn.attention import JointAttention
-from iris3b.nn.mlp import SwiGLU, autocast_operand
-from iris3b.nn.modulation import (
-    ModulationBuilder,
-    gated_norm_residual,
-    norm_modulate_operand,
-)
+from iris3b.nn.mlp import SwiGLU
+from iris3b.nn.modulation import ModulationBuilder, modulate
 from iris3b.nn.norms import RMSNorm
 from iris3b.registry import BLOCKS
 
@@ -92,10 +88,6 @@ class MMDiTBlock(nn.Module):
         cond: torch.Tensor,
         rope_img: torch.Tensor,
         rope_txt: torch.Tensor | None = None,
-        shared_modulation: dict[nn.Linear, torch.Tensor] | None = None,
-        *,
-        inplace_x: bool = False,
-        inplace_y: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``x``: [B, L, D] image tokens; ``y``: [B, T, D] text tokens.
 
@@ -103,45 +95,22 @@ class MMDiTBlock(nn.Module):
         text stream is the untouched input when the block was built with
         ``text_out=False``.
         """
-        mods_x = (
-            self.adaln_img(cond)
-            if shared_modulation is None
-            else shared_modulation[self.adaln_img.core] + self.adaln_img.bias
+        (xs1, xc1, xg1, xs2, xc2, xg2) = self.adaln_img(cond).chunk(6, dim=-1)
+        (ys1, yc1, yg1, ys2, yc2, yg2) = self.adaln_txt(cond).chunk(6, dim=-1)
+        hx = modulate(self.norm_x1(x), xs1, xc1)
+        hy = modulate(self.norm_y1(y), ys1, yc1)
+        attn_x, attn_y = self.attn(
+            hx,
+            hy,
+            rope_img,
+            rope_txt,
+            gate_x=None if self.attn_gate_x is None else torch.sigmoid(self.attn_gate_x(hx)),
+            gate_y=None if self.attn_gate_y is None else torch.sigmoid(self.attn_gate_y(hy)),
         )
-        mods_y = (
-            self.adaln_txt(cond)
-            if shared_modulation is None
-            else shared_modulation[self.adaln_txt.core] + self.adaln_txt.bias
-        )
-        (xs1, xc1, xg1, xs2, xc2, xg2) = mods_x.chunk(6, dim=-1)
-        (ys1, yc1, yg1, ys2, yc2, yg2) = mods_y.chunk(6, dim=-1)
-        hx = norm_modulate_operand(self.norm_x1, x, xs1, xc1, operand=autocast_operand)
-        hy = norm_modulate_operand(self.norm_y1, y, ys1, yc1, operand=autocast_operand)
-        if not torch.is_grad_enabled() and x.device.type == "mps":
-            attn_x, attn_y = self.attn(
-                hx,
-                hy,
-                rope_img,
-                rope_txt,
-                gate_x_logits=None if self.attn_gate_x is None else self.attn_gate_x(hx),
-                gate_y_logits=None if self.attn_gate_y is None else self.attn_gate_y(hy),
-            )
-        else:
-            attn_x, attn_y = self.attn(
-                hx,
-                hy,
-                rope_img,
-                rope_txt,
-                gate_x=None if self.attn_gate_x is None else torch.sigmoid(self.attn_gate_x(hx)),
-                gate_y=None if self.attn_gate_y is None else torch.sigmoid(self.attn_gate_y(hy)),
-            )
-        x = gated_norm_residual(x, xg1, self.attn_post_norm_x, attn_x, inplace=inplace_x)
-        mlp_x = self.mlp_x(norm_modulate_operand(self.norm_x2, x, xs2, xc2, operand=autocast_operand))
-        x = gated_norm_residual(x, xg2, self.mlp_post_norm_x, mlp_x, inplace=not torch.is_grad_enabled())
+        x = x + xg1 * self.attn_post_norm_x(attn_x)
+        x = x + xg2 * self.mlp_post_norm_x(self.mlp_x(modulate(self.norm_x2(x), xs2, xc2)))
         if not self.text_out:
             return x, y
-        y = gated_norm_residual(y, yg1, self.attn_post_norm_y, attn_y, inplace=inplace_y)
-        mlp_y = self.mlp_y(norm_modulate_operand(self.norm_y2, y, ys2, yc2, operand=autocast_operand))
-        return x, gated_norm_residual(
-            y, yg2, self.mlp_post_norm_y, mlp_y, inplace=not torch.is_grad_enabled()
-        )
+        y = y + yg1 * self.attn_post_norm_y(attn_y)
+        y = y + yg2 * self.mlp_post_norm_y(self.mlp_y(modulate(self.norm_y2(y), ys2, yc2)))
+        return x, y

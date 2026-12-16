@@ -57,16 +57,19 @@ class StepReporter:
     def __init__(self, total: int, on_step: Callable[[int, int], None] | None, device: torch.device):
         self.total = total
         self.on_step = on_step
-        self.use_events = device.type == "mps"
+        self.use_events = device.type == "mps" and on_step is not None
         self.done = 0
+        self._events = [torch.mps.Event(), torch.mps.Event()] if self.use_events else []
+        self._slot = 0
         self._pending: torch.mps.Event | None = None
 
     def queued(self) -> None:
         """Call after queuing a step."""
-        if not self.use_events:  # the CPU runs each step before returning
+        if not self.use_events:  # CPU runs synchronously, or no progress callback was given
             self._report()
             return
-        event = torch.mps.Event()
+        event = self._events[self._slot]
+        self._slot ^= 1
         event.record()
         if self._pending is not None:
             self._pending.synchronize()
@@ -133,9 +136,8 @@ class IrisPipeline:
     def _load(self, **cancel) -> MetalIris | torch.nn.Module:
         if self._engine is None:
             if self.model == "turbo":
-                self._engine = load_dit(
-                    self.checkpoint, self.cfg, self.device, dtype=torch.bfloat16, **cancel
-                )
+                dit = load_dit(self.checkpoint, self.cfg, self.device, dtype=torch.bfloat16, **cancel)
+                self._engine = MetalIris(dit, attention_dtype=torch.bfloat16)
             else:
                 dit = load_dit(self.checkpoint, self.cfg, self.device, **cancel)
                 self._engine = MetalIris(dit, attention_dtype=self.attention_dtype)
@@ -370,59 +372,65 @@ class IrisPipeline:
         attach_metadata(images, metadata)
 
     def _turbo(self, prompts, height, width, seed, on_step, cancel):
-        # Preserve official arithmetic: exported BF16 Linear weights have exactly
-        # the values the FP32-master recipe casts to under BF16 autocast.
-        # All non-linear parameters remain FP32.
-        # Metal FP16 failed the release typography gate.
+        # Preserve official BF16 linear weights + FP32 non-linear parameters on
+        # the unified MetalIris engine (BF16 trunk + BF16 attention; FP16 failed
+        # the release typography gate).
         encodings = self.encode(prompts, **cancel)
         model = self._load(**cancel)
-        prepared = self._conditioning(prompts, encodings, model) if isinstance(model, IrisDiT) else None
         reporter = StepReporter(len(self.sigmas), on_step, self.device)
-
-        class CachedEncoder:
-            def encode(self, texts):
-                states, mask = (torch.cat(parts) for parts in zip(*encodings, strict=True))
-                return SimpleNamespace(embeddings=states, mask=mask)
-
-        class ReportingModel:
-            cfg = model.cfg
-            prepared_text = prepared
-
-            def parameters(self):
-                return model.parameters()
-
-            def __call__(self, x, t, y, y_mask):
-                if isinstance(model, IrisDiT):
-                    out = model(
-                        x,
-                        t,
-                        y,
-                        y_mask=y_mask,
-                        prepared_text=self.prepared_text,
-                        precompute_modulation=model.cfg.modulation == "shared_bias",
-                    )
-                else:
-                    out = model(x, t, y, y_mask=y_mask)
-                reporter.queued()
-                return out
-
         generator = torch.Generator().manual_seed(seed)
         noise = torch.randn(len(prompts), 3, height, width, generator=generator)
-        with torch.autocast(self.device.type, dtype=torch.bfloat16):
-            x = generate_few_step(
-                ReportingModel(),
-                CachedEncoder(),
-                prompts,
-                height,
-                width,
-                list(self.sigmas),
-                device=self.device,
-                noise=noise,
-                num_train_timesteps=self.cfg.flow.num_train_timesteps,
-                prediction=self.cfg.flow.prediction,
-                check=require_finite,
-            )
-        reporter.finish()
-        images = to_images(x, clamped=True)
+
+        if isinstance(model, MetalIris):
+            cond = self._conditioning(prompts, encodings, model)
+            x = noise.to(device=self.device, dtype=torch.float32)
+            sigmas = self.sigmas
+            num_train_timesteps = self.cfg.flow.num_train_timesteps
+            prediction = self.cfg.flow.prediction
+            for i, s in enumerate(sigmas):
+                t = torch.full((x.shape[0],), s * num_train_timesteps, device=x.device, dtype=torch.float32)
+                out = model(x, t, cond)
+                reporter.queued()
+                clean = out if prediction == "x" else x - s * out
+                if i + 1 < len(sigmas):
+                    s_next = sigmas[i + 1]
+                    implied_noise = (x - (1.0 - s) * clean) / s
+                    x = (1.0 - s_next) * clean + s_next * implied_noise
+            reporter.finish()
+            images = to_images(require_finite(clean), clamped=False)
+        else:
+            # Fallback for unit tests that monkeypatch self._engine with a non-MetalIris stub.
+            class CachedEncoder:
+                def encode(self, texts):
+                    states, mask = (torch.cat(parts) for parts in zip(*encodings, strict=True))
+                    return SimpleNamespace(embeddings=states, mask=mask)
+
+            class ReportingModel:
+                cfg = model.cfg
+
+                def parameters(self):
+                    return model.parameters()
+
+                def __call__(self, x, t, y, y_mask):
+                    out = model(x, t, y, y_mask=y_mask)
+                    reporter.queued()
+                    return out
+
+            with torch.autocast(self.device.type, dtype=torch.bfloat16):
+                x = generate_few_step(
+                    ReportingModel(),
+                    CachedEncoder(),
+                    prompts,
+                    height,
+                    width,
+                    list(self.sigmas),
+                    device=self.device,
+                    noise=noise,
+                    num_train_timesteps=self.cfg.flow.num_train_timesteps,
+                    prediction=self.cfg.flow.prediction,
+                    check=require_finite,
+                )
+            reporter.finish()
+            images = to_images(x, clamped=True)
         self._metadata(images, prompts, height, width, seed, len(self.sigmas), 1.0, "")
         return images

@@ -17,7 +17,6 @@ from torch import nn
 from iris3b.config import ModelConfig
 from iris3b.models import ac
 from iris3b.models.blocks.pit import PiTBlock
-from iris3b.models.blocks.single_stream import SingleStreamBlock
 from iris3b.nn.embeddings import (
     LayerwiseTextEmbedder,
     PatchEmbedder,
@@ -27,7 +26,7 @@ from iris3b.nn.embeddings import (
     TransformerTextEmbedder,
     trim_shape_cache,
 )
-from iris3b.nn.modulation import ModulationBuilder, norm_operand
+from iris3b.nn.modulation import ModulationBuilder
 from iris3b.nn.norms import RMSNorm
 from iris3b.nn.rope import rope_1d, rope_2d
 from iris3b.registry import BLOCKS
@@ -59,7 +58,7 @@ class FinalLayer(nn.Module):
         self.linear = nn.Linear(hidden_size, out_dim, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.linear(norm_operand(self.norm, x))
+        return self.linear(self.norm(x))
 
 
 class IrisDiT(nn.Module):
@@ -287,9 +286,6 @@ class IrisDiT(nn.Module):
         y: torch.Tensor,
         capture: tuple[int, ...] = (),
         y_mask: torch.Tensor | None = None,
-        *,
-        prepared_text: torch.Tensor | None = None,
-        precompute_modulation: bool = False,
     ) -> IrisOutput:
         """Predict flow velocity.
 
@@ -303,17 +299,8 @@ class IrisDiT(nn.Module):
                 ``text_adapter="linear"``; REQUIRED by the masked transformer
                 adapters, which raise rather than run maskless. The trunk's
                 joint attention never consumes it.
-            prepared_text: optional embed_text result for this exact ordered batch.
-                Reused only during no-grad inference; never cropped or approximated.
-            precompute_modulation: evaluate shared_bias cores once for this forward.
         """
         cfg = self.cfg
-        if (prepared_text is not None or precompute_modulation) and (
-            self.training or torch.is_grad_enabled()
-        ):
-            raise ValueError("prepared conditioning is only supported for no-grad inference")
-        if precompute_modulation and cfg.modulation != "shared_bias":
-            raise ValueError("precomputed modulation requires shared_bias")
         p = cfg.patch_size
         batch, _, height, width = x.shape
         if height % p or width % p:
@@ -328,7 +315,7 @@ class IrisDiT(nn.Module):
         t_emb = self.t_embedder(t)  # [B, 1, D]
         cond = F.silu(t_emb)
 
-        y = self.embed_text(y, y_mask) if prepared_text is None else prepared_text
+        y = self.embed_text(y, y_mask)
 
         rope_img = self._fetch_rope_img(grid, x.device)
         rope_txt = self._fetch_rope_txt(y.shape[1], x.device)
@@ -337,41 +324,9 @@ class IrisDiT(nn.Module):
         policy = self.activation_checkpointing if self.training else "none"
         every = self.ac_selective_every
 
-        shared = (
-            {core: core(cond) for core in self.modulation_cores.values()} if precompute_modulation else None
-        )
-        rope_joint = (
-            torch.cat([rope_txt, rope_img])
-            if shared is not None and rope_txt is not None and not torch.is_grad_enabled()
-            else None
-        )
-        can_inplace = not torch.is_grad_enabled() and not capture
-        y_private = prepared_text is None
         features: dict[int, torch.Tensor] = {}
-        tokens = None  # joined [text | image] rows, inference only
         for i, block in enumerate(self.blocks):
-            if shared is not None and isinstance(block, SingleStreamBlock):
-                if tokens is None:
-                    tokens = torch.cat([y, s], dim=1)
-                tokens = block.forward_joint(
-                    tokens,
-                    y.shape[1],
-                    cond,
-                    rope_img,
-                    rope_txt,
-                    shared,
-                    rope_joint=rope_joint,
-                    inplace=can_inplace,
-                )
-                s = tokens[:, y.shape[1] :] if block.text_out else tokens
-            elif shared is not None and policy == "none" and can_inplace:
-                s, y = block(s, y, cond, rope_img, rope_txt, shared, inplace_x=True, inplace_y=y_private)
-                y_private = True
-            else:
-                inputs = (s, y, cond, rope_img, rope_txt)
-                if shared is not None:
-                    inputs += (shared,)
-                s, y = ac.run(block, inputs, policy, i, every)
+            s, y = ac.run(block, (s, y, cond, rope_img, rope_txt), policy, i, every)
             if i + 1 in capture:
                 features[i + 1] = s
 
@@ -385,10 +340,7 @@ class IrisDiT(nn.Module):
             pixels = self.pixel_embedder(x)  # [B*L, p*p, d_pix]
             rope_pix = self._fetch_rope_pix(grid, x.device)
             for i, block in enumerate(self.pixel_blocks):
-                if policy == "none" and can_inplace:
-                    pixels = block(pixels, s_cond, rope_pix, grid, inplace=True)
-                else:
-                    pixels = ac.run(block, (pixels, s_cond, rope_pix, grid), policy, i, every)
+                pixels = ac.run(block, (pixels, s_cond, rope_pix, grid), policy, i, every)
             out = self.final_layer(pixels)  # [B*L, p*p, C]
             folded = out.reshape(batch, n_patches, p * p, -1).permute(0, 3, 2, 1)
             folded = folded.reshape(batch, -1, n_patches)

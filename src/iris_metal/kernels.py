@@ -7,12 +7,15 @@
   + downcast, the input of every attention and MLP branch.
 - ``gated_residual_rms_norm_``: single-pass register-cached sandwich post-norm +
   adaLN gate + residual add, in place on the FP32 residual stream.
-- ``pixel_embed_norm``: fused ``PixelEmbedder`` (projection + 2D sincos pos +
-  patchify) and first ``pixel_rms_norm`` in one pass.
+- ``pixel_embed_norm``: fused ``PixelEmbedder`` (projection + separable 1D
+  sincos pos + patchify) and first ``pixel_rms_norm`` in one pass.
 - ``pixel_mlp_``: the per-pixel half of a pixel-transformer block (both
   modulated residual adds, RMSNorm and the 16 -> 64 -> 16 GELU MLP with
   threadgroup-cached weights) plus the RMSNorm that feeds the next block, one
   thread per pixel.
+- ``silu_mul_``: exact in-place SwiGLU ``a = silu(a) * b`` for BF16/FP16.
+- ``gated_attn_transpose_``: exact in-place ``[B, H, N, D] -> [B, N, H*D]``
+  attention output transpose + sigmoid content gate multiply.
 
 Rounding is deliberately coarser-grained than the upstream autocast path,
 which rounds after nearly every elementwise op: norms, gains, modulation and
@@ -25,7 +28,7 @@ The ``float*`` kernel arguments (norm gains, rotary tables, modulation) must
 be FP32; the wrappers check this, since a BF16 gain would be misread silently.
 """
 
-from functools import cache
+from functools import cache, lru_cache
 
 import torch
 
@@ -356,23 +359,25 @@ kernel void pixel_rms_norm(
   store_normed4(out + idx * PIX4, x4, w4, eps);
 }
 
-// Fused PixelEmbedder (proj + optional 2D sincos pos + patchify) + block0.norm1.
+// Fused PixelEmbedder (proj + optional separable 1D sincos pos + patchify) + block0.norm1.
 // x: [B, C, H, W] FP32 (C = 3 or 4); writes pixels and normed_out in [B*Hp*Wp, p*p, 16] BF16.
+// pos_w: [W, 8] BF16 (2 x bfloat4 per x); pos_h: [H, 8] BF16 (2 x bfloat4 per y).
 kernel void pixel_embed_norm(
     device const float* x [[buffer(0)]],
     device const bfloat* proj_w [[buffer(1)]],
     device const bfloat* proj_b [[buffer(2)]],
-    device const bfloat4* pos_embed [[buffer(3)]],
-    device const float4* norm_w [[buffer(4)]],
-    device bfloat4* pixels_out [[buffer(5)]],
-    device bfloat4* normed_out [[buffer(6)]],
-    constant uint& batch [[buffer(7)]],
-    constant uint& channels [[buffer(8)]],
-    constant uint& height [[buffer(9)]],
-    constant uint& width [[buffer(10)]],
-    constant uint& patch [[buffer(11)]],
-    constant uint& has_pos [[buffer(12)]],
-    constant float& eps [[buffer(13)]],
+    device const bfloat4* pos_w [[buffer(3)]],
+    device const bfloat4* pos_h [[buffer(4)]],
+    device const float4* norm_w [[buffer(5)]],
+    device bfloat4* pixels_out [[buffer(6)]],
+    device bfloat4* normed_out [[buffer(7)]],
+    constant uint& batch [[buffer(8)]],
+    constant uint& channels [[buffer(9)]],
+    constant uint& height [[buffer(10)]],
+    constant uint& width [[buffer(11)]],
+    constant uint& patch [[buffer(12)]],
+    constant uint& has_pos [[buffer(13)]],
+    constant float& eps [[buffer(14)]],
     uint idx [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float w_proj[PIX * 4];
@@ -426,7 +431,8 @@ kernel void pixel_embed_norm(
       acc[k] = round_bf16(s);
     }
     if (has_pos) {
-      acc = round_bf16_4(acc + float4(pos_embed[spatial * PIX4 + g]));
+      const bfloat4 pe = g < 2 ? pos_w[x_coord * 2 + g] : pos_h[y * 2 + (g - 2)];
+      acc = round_bf16_4(acc + float4(pe));
     }
     out4[g] = acc;
     pixels_out[idx * PIX4 + g] = bfloat4(acc);
@@ -537,6 +543,60 @@ kernel void pixel_mlp(
   }
   store_normed4(next_input + idx * PIX4, x4, tg_next_w, eps);
 }
+
+template <typename T, int N>
+kernel void silu_mul_inplace(
+    device vec<T, N>* a [[buffer(0)]], device const vec<T, N>* b [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+  const vec<float, N> va = vec<float, N>(a[i]);
+  const vec<T, N> s = vec<T, N>(va / (1.0f + exp(-va)));
+  a[i] = vec<T, N>(vec<float, N>(s) * vec<float, N>(b[i]));
+}
+
+template <typename GateT, typename AttnT>
+kernel void gated_attn_transpose_inplace(
+    device vec<GateT, 4>* gate [[buffer(0)]],
+    device const vec<AttnT, 4>* attn [[buffer(1)]],
+    constant uint& n_out [[buffer(2)]],
+    constant uint& n_attn [[buffer(3)]],
+    constant uint& heads [[buffer(4)]],
+    constant uint& d4 [[buffer(5)]],
+    constant uint& token_offset [[buffer(6)]],
+    uint3 pos [[thread_position_in_grid]]) {
+  const uint j = pos.x;
+  const uint head = pos.y;
+  const uint bt = pos.z;
+  const uint batch = bt / n_out;
+  const uint token = bt - batch * n_out;
+  const uint g_idx = (bt * heads + head) * d4 + j;
+  const uint a_idx = ((batch * heads + head) * n_attn + token_offset + token) * d4 + j;
+  const float4 gv = float4(gate[g_idx]);
+  const vec<GateT, 4> sig = vec<GateT, 4>(1.0f / (1.0f + exp(-gv)));
+  const vec<GateT, 4> av = vec<GateT, 4>(float4(attn[a_idx]));
+  gate[g_idx] = vec<GateT, 4>(float4(av) * float4(sig));
+}
+
+template [[host_name("silu_mul4_bf16")]] kernel void silu_mul_inplace<bfloat, 4>(
+    device bfloat4*, device const bfloat4*, uint);
+template [[host_name("silu_mul2_bf16")]] kernel void silu_mul_inplace<bfloat, 2>(
+    device bfloat2*, device const bfloat2*, uint);
+template [[host_name("silu_mul4_fp16")]] kernel void silu_mul_inplace<half, 4>(
+    device half4*, device const half4*, uint);
+template [[host_name("silu_mul2_fp16")]] kernel void silu_mul_inplace<half, 2>(
+    device half2*, device const half2*, uint);
+
+template [[host_name("gated_attn_transpose_bf16_bf16")]] kernel void gated_attn_transpose_inplace<bfloat, bfloat>(
+    device bfloat4*, device const bfloat4*, constant uint&, constant uint&, constant uint&, constant uint&,
+    constant uint&, uint3);
+template [[host_name("gated_attn_transpose_fp16_fp16")]] kernel void gated_attn_transpose_inplace<half, half>(
+    device half4*, device const half4*, constant uint&, constant uint&, constant uint&, constant uint&,
+    constant uint&, uint3);
+template [[host_name("gated_attn_transpose_fp16_bf16")]] kernel void gated_attn_transpose_inplace<half, bfloat>(
+    device half4*, device const bfloat4*, constant uint&, constant uint&, constant uint&, constant uint&,
+    constant uint&, uint3);
+template [[host_name("gated_attn_transpose_bf16_fp16")]] kernel void gated_attn_transpose_inplace<bfloat, half>(
+    device bfloat4*, device const half4*, constant uint&, constant uint&, constant uint&, constant uint&,
+    constant uint&, uint3);
 """
 
 _TYPE_NAMES = {torch.float32: "float", torch.bfloat16: "bfloat", torch.float16: "half"}
@@ -817,7 +877,100 @@ def gated_residual_rms_norm_(
     return residual
 
 
+def _aligned(t: torch.Tensor) -> bool:
+    """Rows the kernels can read as aligned four-element vectors."""
+    return t.stride(-1) == 1 and t.storage_offset() % 4 == 0 and (t.dim() < 2 or t.stride(-2) % 4 == 0)
+
+
+def silu_mul_(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """In-place ``a = silu(a) * b``, exact on MPS BF16/FP16 inference."""
+    if (
+        not torch.is_grad_enabled()
+        and a.device.type == "mps"
+        and a.dtype in (torch.bfloat16, torch.float16)
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and a.storage_offset() % 2 == 0
+        and b.storage_offset() % 2 == 0
+        and 0 < a.numel() < 2**31
+        and a.numel() % 2 == 0
+    ):
+        suffix = "bf16" if a.dtype == torch.bfloat16 else "fp16"
+        if a.numel() % 4 == 0 and a.storage_offset() % 4 == 0 and b.storage_offset() % 4 == 0:
+            n = a.numel() // 4
+            getattr(_library(), f"silu_mul4_{suffix}")(a, b, threads=[n], group_size=[min(256, n)])
+        else:
+            n = a.numel() // 2
+            getattr(_library(), f"silu_mul2_{suffix}")(a, b, threads=[n], group_size=[min(256, n)])
+        return a
+    return torch.nn.functional.silu(a) * b
+
+
+def gated_attn_transpose_(
+    gate_logits: torch.Tensor, attn_out: torch.Tensor, token_offset: int = 0
+) -> torch.Tensor | None:
+    """In-place ``gate_logits = attn_out[:, :, offset:offset+N].transpose(1, 2).flatten(2) * sigmoid(gate_logits)``.
+
+    ``gate_logits``: contiguous ``[B, N_out, H * D]`` (BF16/FP16); ``attn_out``: contiguous
+    ``[B, H, N_attn, D]`` (BF16/FP16). Returns ``None`` if unsupported so caller can fall back.
+    """
+    if (
+        torch.is_grad_enabled()
+        or gate_logits.device.type != "mps"
+        or attn_out.device != gate_logits.device
+        or gate_logits.dtype not in (torch.bfloat16, torch.float16)
+        or attn_out.dtype not in (torch.bfloat16, torch.float16)
+        or gate_logits.dim() != 3
+        or attn_out.dim() != 4
+        or not gate_logits.is_contiguous()
+        or not attn_out.is_contiguous()
+        or not _aligned(gate_logits)
+        or not _aligned(attn_out)
+    ):
+        return None
+    batch, n_out, dim = gate_logits.shape
+    a_batch, heads, n_attn, head_dim = attn_out.shape
+    if (
+        batch != a_batch
+        or heads * head_dim != dim
+        or head_dim % 4 != 0
+        or token_offset < 0
+        or token_offset + n_out > n_attn
+        or gate_logits.numel() >= 2**31
+        or attn_out.numel() >= 2**31
+    ):
+        return None
+    d4 = head_dim // 4
+    g_name = "bf16" if gate_logits.dtype == torch.bfloat16 else "fp16"
+    a_name = "bf16" if attn_out.dtype == torch.bfloat16 else "fp16"
+    getattr(_library(), f"gated_attn_transpose_{g_name}_{a_name}")(
+        gate_logits,
+        attn_out,
+        n_out,
+        n_attn,
+        heads,
+        d4,
+        token_offset,
+        threads=[d4, heads, batch * n_out],
+        group_size=[min(32, d4), min(8, heads), 1],
+    )
+    return gate_logits
+
+
 PIXEL_WIDTH, PIXEL_HIDDEN = 16, 64
+
+
+@lru_cache(maxsize=16)
+def _pixel_pos_1d(length: int, device_str: str) -> torch.Tensor:
+    """Separable 1D sincos table ``[length, 8]`` BF16 matching ``sincos_pos_embed_2d(16, H, W)``."""
+    half = PIXEL_WIDTH // 4  # 4 sin + 4 cos = 8 channels per axis
+    omega = 1.0 / (10000.0 ** (torch.arange(half, dtype=torch.float64) / float(half)))
+    pos = torch.arange(length, dtype=torch.float32).double()
+    angles = torch.outer(pos, omega)
+    table = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1).float()
+    return table.to(device=torch.device(device_str), dtype=torch.bfloat16).contiguous()
 
 
 def pixel_rms_norm(pixels: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -868,18 +1021,20 @@ def pixel_embed_norm(
     pixels = torch.empty(shape, device=x.device, dtype=torch.bfloat16)
     normed = torch.empty(shape, device=x.device, dtype=torch.bfloat16)
     has_pos = 1 if embedder.abs_pos_embed else 0
-    pos = (
-        embedder._pos(height, width, x.device, torch.bfloat16).contiguous()
-        if has_pos
-        else torch.empty(4, device=x.device, dtype=torch.bfloat16)
-    )
+    if has_pos:
+        dev = str(x.device)
+        pos_w = _pixel_pos_1d(width, dev)
+        pos_h = _pixel_pos_1d(height, dev)
+    else:
+        pos_w = pos_h = torch.empty(4, device=x.device, dtype=torch.bfloat16)
     total = batch * height * width
     grid = ((total + 255) // 256) * 256
     _library().pixel_embed_norm(
         x,
         embedder.proj.weight,
         embedder.proj.bias,
-        pos,
+        pos_w,
+        pos_h,
         norm_weight,
         pixels,
         normed,
@@ -931,6 +1086,8 @@ def pixel_mlp_(
     fc2: torch.nn.Linear,
     next_norm_weight: torch.Tensor,
     eps: float,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Finish a post-modulated PiT block in place; return the next block's normed input.
 
@@ -938,6 +1095,8 @@ def pixel_mlp_(
     ``branch`` may also have half as many leading rows as ``pixels`` when CFG batch 2
     shares an identical first-block attention output.
     ``mods``: BF16 ``[..., 64]`` per pixel (scale1, shift1, scale2, shift2).
+    When ``out`` is given, writes the next block's normed input into it to reuse an
+    existing buffer instead of allocating a fresh one.
     """
     shared_branch = (
         branch.shape[1:] == pixels.shape[1:]
@@ -946,7 +1105,12 @@ def pixel_mlp_(
     )
     if pixels.device.type != "mps" or pixels.dtype != torch.bfloat16:
         b_full = branch.repeat(2, *([1] * (branch.dim() - 1))) if shared_branch else branch
-        return pixel_mlp_reference(pixels, b_full, mods, norm_weight, fc1, fc2, next_norm_weight, eps)
+        res = pixel_mlp_reference(pixels, b_full, mods, norm_weight, fc1, fc2, next_norm_weight, eps)
+        if out is not None:
+            _require(out.shape == pixels.shape and out.dtype == pixels.dtype, "pixel_mlp_ out mismatch")
+            out.copy_(res)
+            return out
+        return res
     _require(
         pixels.shape[-1] == PIXEL_WIDTH
         and (branch.shape == pixels.shape or shared_branch)
@@ -969,7 +1133,19 @@ def pixel_mlp_(
         norm_weight.numel() == next_norm_weight.numel() == PIXEL_WIDTH,
         "pixel_mlp_ gain width mismatch",
     )
-    next_input = torch.empty_like(pixels)
+    if out is not None:
+        _require(
+            out.shape == pixels.shape
+            and out.dtype == torch.bfloat16
+            and out.device == pixels.device
+            and out.is_contiguous()
+            and out.data_ptr() != pixels.data_ptr()
+            and out.data_ptr() != branch.data_ptr(),
+            "pixel_mlp_ out must be a distinct contiguous BF16 buffer matching pixels",
+        )
+        next_input = out
+    else:
+        next_input = torch.empty_like(pixels)
     n_pixels = pixels.numel() // PIXEL_WIDTH
     branch_pixels = branch.numel() // PIXEL_WIDTH
     grid = ((n_pixels + 255) // 256) * 256

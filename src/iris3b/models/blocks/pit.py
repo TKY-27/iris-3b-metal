@@ -24,7 +24,7 @@ from torch import nn
 
 from iris3b.nn.attention import SelfAttention
 from iris3b.nn.mlp import GeluMLP
-from iris3b.nn.modulation import modulate, modulated_residual, norm_operand
+from iris3b.nn.modulation import modulate
 from iris3b.nn.norms import RMSNorm
 
 
@@ -71,49 +71,21 @@ class PiTBlock(nn.Module):
         attn = self.attn(compact.reshape(batch, n_patches, -1), rope=rope)
         return self.expand(attn.reshape(batch * n_patches, -1)).reshape_as(pixels)
 
-    # L2-resident patch chunk size for post-modulated PiT tails (512 * 256 * 64 * 2 B = 16 MiB).
-    _TAIL_CHUNK = 512
-
     def forward(
         self,
         x: torch.Tensor,
         cond: torch.Tensor,
         rope: torch.Tensor,
         grid: tuple[int, int],
-        *,
-        inplace: bool = False,
     ) -> torch.Tensor:
         """``x``: [B*L, p*p, d_pix]; ``cond``: [B*L, cond_dim]; ``grid``: (H/p, W/p)."""
+        mods = self.adaln(cond).reshape(x.shape[0], self.pixels_per_patch, -1)
         if self.modulation == "pre":
-            mods = self.adaln(cond).reshape(x.shape[0], self.pixels_per_patch, -1)
             shift1, scale1, gate1, shift2, scale2, gate2 = mods.chunk(6, dim=-1)
             h = modulate(self.norm1(x), shift1, scale1)
             x = x + gate1 * self._global_attn(h, rope, grid)
             x = x + gate2 * self.mlp(modulate(self.norm2(x), shift2, scale2))
             return x
-        # Compute attention before adaln so the 134 MiB modulation tensor does
-        # not overlap with attention activations in unified memory.
-        attn = self._global_attn(norm_operand(self.norm1, x), rope, grid)
-        mods = self.adaln(cond).reshape(x.shape[0], self.pixels_per_patch, -1)
-        n_rows = x.shape[0]
-        if (
-            not torch.is_grad_enabled()
-            and x.device.type == "mps"
-            and x.dtype == torch.bfloat16
-            and n_rows > self._TAIL_CHUNK
-        ):
-            out = x if inplace else torch.empty_like(x)
-            for start in range(0, n_rows, self._TAIL_CHUNK):
-                end = min(start + self._TAIL_CHUNK, n_rows)
-                scale1, shift1, scale2, shift2 = mods[start:end].chunk(4, dim=-1)
-                xc = modulated_residual(x[start:end], attn[start:end], shift1, scale1, inplace=inplace)
-                mc = self.mlp(norm_operand(self.norm2, xc))
-                xc = modulated_residual(xc, mc, shift2, scale2, inplace=True)
-                if not inplace:
-                    out[start:end] = xc
-            return out
         scale1, shift1, scale2, shift2 = mods.chunk(4, dim=-1)
-        x = modulated_residual(x, attn, shift1, scale1, inplace=inplace)
-        return modulated_residual(
-            x, self.mlp(norm_operand(self.norm2, x)), shift2, scale2, inplace=not torch.is_grad_enabled()
-        )
+        x = x + modulate(self._global_attn(self.norm1(x), rope, grid), shift1, scale1)
+        return x + modulate(self.mlp(self.norm2(x)), shift2, scale2)

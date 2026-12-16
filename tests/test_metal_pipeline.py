@@ -70,14 +70,27 @@ def test_steps_are_reported_after_the_gpu_finishes_them(monkeypatch):
     for _ in range(3):
         reporter.queued()
     reporter.finish()
-    # step k is reported only after waiting for step k's event, and step k + 1
-    # is queued before that wait, so the GPU always has work
+    # Two pooled events ping-pong across all steps: step k is reported only after
+    # waiting for step k's event, and step k + 1 is queued before that wait.
+    assert FakeEvent.count == 2
     assert log == [
         ("record", 1),
         ("record", 2), ("wait", 1), ("report", 1),
-        ("record", 3), ("wait", 2), ("report", 2),
-        ("wait", 3), ("report", 3),
+        ("record", 1), ("wait", 2), ("report", 2),
+        ("wait", 1), ("report", 3),
     ]  # fmt: skip
+
+
+def test_step_reporter_skips_events_when_callback_is_none(monkeypatch):
+    created = []
+    monkeypatch.setattr(torch.mps, "Event", lambda: created.append(1))
+    reporter = pipeline.StepReporter(4, None, torch.device("mps"))
+    assert not reporter.use_events
+    for _ in range(4):
+        reporter.queued()
+    reporter.finish()
+    assert reporter.done == 4
+    assert not created
 
 
 def test_steps_are_reported_immediately_off_the_gpu():
