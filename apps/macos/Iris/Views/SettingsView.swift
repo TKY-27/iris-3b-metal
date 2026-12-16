@@ -134,7 +134,8 @@ struct EnginePage: View {
     @Environment(ModelManager.self) private var models
     @AppStorage(IdleMemoryRelease.key) private var idleRelease = IdleMemoryRelease.never
     @State private var path = ""
-    @State private var port = 8765
+    // text, not a formatted value: that commits only on Return, so Apply would read the old port
+    @State private var portText = ""
     @State private var found: [URL] = []
     @State private var resolved: URL?
     @State private var releasing = false
@@ -206,7 +207,7 @@ struct EnginePage: View {
                                     path = url.path
                                     Task { await engine.use(url) }
                                 }
-                                .disabled(generator.isBusy)
+                                .disabled(generator.isBusy || models.download != nil)
                             } label: {
                                 Text(AgentPrompt.tilde(url.path, home: NSHomeDirectory()))
                                     .font(.caption.monospaced())
@@ -217,12 +218,12 @@ struct EnginePage: View {
                         }
                     }
                 }
-                TextField(String(localized: "Preferred port"), value: $port, format: .number.grouping(.never))
+                TextField(String(localized: "Preferred port"), text: $portText)
                     .help("\(EngineController.portRange.lowerBound)–\(EngineController.portRange.upperBound)")
                 HStack {
                     Spacer()
                     Button(String(localized: "Apply and Restart Engine"), action: apply)
-                        .disabled(generator.isBusy || engine.state == .starting)
+                        .disabled(generator.isBusy || models.download != nil || engine.state == .starting)
                         .help(generator.isBusy ? String(localized: "Wait for the current request to finish") : "")
                 }
             } header: {
@@ -242,7 +243,7 @@ struct EnginePage: View {
         .formStyle(.grouped)
         .onAppear {
             path = engine.executablePath
-            port = engine.port
+            portText = String(engine.port)
         }
         // a disk scan; kept off the main thread
         .task(id: engine.state) {
@@ -275,8 +276,8 @@ struct EnginePage: View {
     private func apply() {
         engine.executablePath = path
         // a port saved only when changed lets Iris pick a free one when the default is busy
-        if port != engine.port { engine.port = port }
-        port = engine.port  // an out-of-range entry shows the clamped port that was saved
+        if let port = Int(portText.trimmingCharacters(in: .whitespaces)), port != engine.port { engine.port = port }
+        portText = String(engine.port)  // an out-of-range or invalid entry shows the port that was saved
         Task { await engine.restart(launching: !path.isEmpty) }
     }
 

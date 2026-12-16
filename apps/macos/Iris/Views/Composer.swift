@@ -22,6 +22,13 @@ struct Composer: View {
         .animation(Theme.motion(Theme.arrive, reduce: reduceMotion), value: noticeState)
         .onAppear { promptFocused = workspace.attachment == nil }
         .onChange(of: workspace.promptFocusRequests) { promptFocused = workspace.attachment == nil }
+        // Settings (⌘,) is modal: popovers left open would float over it
+        .onChange(of: workspace.showsControls) { _, shows in
+            if shows {
+                showsTuning = false
+                showsStudio = false
+            }
+        }
     }
 
     // MARK: - Parts
@@ -337,10 +344,12 @@ private struct ProgressRing: View {
 }
 
 /// Green when the selected model is on disk, a download arrow when it is not, nothing when
-/// the engine cannot say.
+/// the engine cannot say. Without color, a model still to download shows a dashed circle so it
+/// differs from one downloading.
 struct ReadinessDot: View {
     let ready: Bool?
     var downloading = false
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     var body: some View {
         if downloading {
@@ -349,7 +358,8 @@ struct ReadinessDot: View {
             if ready {
                 Circle().fill(.green).frame(width: 6, height: 6).accessibilityHidden(true)
             } else {
-                Image(systemName: "arrow.down.circle").foregroundStyle(.orange).accessibilityHidden(true)
+                Image(systemName: differentiateWithoutColor ? "circle.dashed" : "arrow.down.circle")
+                    .foregroundStyle(.orange).accessibilityHidden(true)
             }
         }
     }

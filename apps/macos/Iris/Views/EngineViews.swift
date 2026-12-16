@@ -129,7 +129,7 @@ struct EngineBanner: View {
                     Text(String(localized: "Model weights download when first used."))
                         .foregroundStyle(.secondary)
                     if let line = engine.logTail.last {
-                        Text(line)
+                        Text(AgentPrompt.tilde(line, home: NSHomeDirectory()))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
@@ -195,7 +195,7 @@ struct SetupCard: View {
             .controlSize(.small)
             if !engine.logTail.isEmpty {
                 DisclosureGroup(String(localized: "Details")) {
-                    Text(engine.logTail.suffix(6).joined(separator: "\n"))
+                    Text(AgentPrompt.tilde(engine.logTail.suffix(6).joined(separator: "\n"), home: NSHomeDirectory()))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)

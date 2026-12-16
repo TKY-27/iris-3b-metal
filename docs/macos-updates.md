@@ -1,16 +1,16 @@
 # Iris for macOS
 
-## Install v0.7.0
+## Install v1.0.0
 
-You need an Apple Silicon Mac running macOS 15 or later and Python 3.11 or later
+You need an Apple Silicon Mac running macOS 15 or later and Python 3.11–3.14
 ([Python 3.14 recommended](https://www.python.org/downloads/macos/), or [`uv`](https://docs.astral.sh/uv/)).
 The app runs a separate Python engine. The release includes neither Python nor
 [model weights](../README.md#get-started). Allow space for both downloads and generated images.
 
 ### Quick setup in the app
 
-1. Download `Iris-0.7.0-1-arm64.zip` and `SHA256SUMS` from the
-   [v0.7.0 release](https://github.com/TKY-27/iris-3b-metal/releases/tag/v0.7.0), verify
+1. Download `Iris-1.0.0-1-arm64.zip` and `SHA256SUMS` from the
+   [v1.0.0 release](https://github.com/TKY-27/iris-3b-metal/releases/tag/v1.0.0), verify
    `shasum -a 256 --ignore-missing -c SHA256SUMS` in `~/Downloads`, unzip **Iris.app**, and move
    it to **Applications**.
 2. Open Iris. The app is ad-hoc signed without Developer ID or notarization.
@@ -23,12 +23,12 @@ The app runs a separate Python engine. The release includes neither Python nor
 
 ### Manual verification and engine setup
 
-Save these four files from the [v0.7.0 release](https://github.com/TKY-27/iris-3b-metal/releases/tag/v0.7.0)
+Save these four files from the [v1.0.0 release](https://github.com/TKY-27/iris-3b-metal/releases/tag/v1.0.0)
 to Downloads.
 
-- `Iris-0.7.0-1-arm64.zip`
-- `iris_3b_metal-0.7.0-py3-none-any.whl`
-- `iris-engine-0.7.0-constraints.txt`
+- `Iris-1.0.0-1-arm64.zip`
+- `iris_3b_metal-1.0.0-py3-none-any.whl`
+- `iris-engine-1.0.0-constraints.txt`
 - `SHA256SUMS`
 
 In Terminal, run `(cd ~/Downloads && shasum -a 256 -c SHA256SUMS)`.
@@ -37,15 +37,15 @@ Continue only if the ZIP, wheel and constraints file all report `OK`.
 ```sh
 (
   set -e
-  engine="$HOME/.local/share/iris-engine-0.7.0"
+  engine="$HOME/.local/share/iris-engine-1.0.0"
   if [ -e "$engine" ] || [ -L "$engine" ]; then
     echo "Choose another path. $engine already exists." >&2
     exit 1
   fi
   python3.14 -m venv "$engine"
   "$engine/bin/python" -m pip install \
-    -c "$HOME/Downloads/iris-engine-0.7.0-constraints.txt" \
-    "$HOME/Downloads/iris_3b_metal-0.7.0-py3-none-any.whl"
+    -c "$HOME/Downloads/iris-engine-1.0.0-constraints.txt" \
+    "$HOME/Downloads/iris_3b_metal-1.0.0-py3-none-any.whl"
   "$engine/bin/iris-metal" doctor
 )
 ```
@@ -58,7 +58,8 @@ when another engine already answers on the port; Iris then uses a free loopback 
 The in-app installer builds the new environment beside the current one
 (`Engine.installing`) and replaces the current one only after the new engine passes its check.
 The replaced environment goes to the Trash. A failed or cancelled install leaves the current
-engine as it was.
+engine as it was; if the moved engine fails its final check, Iris puts the previous one back.
+The installer prefers Python 3.11–3.14 because new Python releases often lack PyTorch wheels.
 
 ## Settings and controls
 
@@ -110,7 +111,7 @@ codesign --force --sign - apps/macos/build/Build/Products/Release/Iris.app
 Validate the packaging arguments without creating files.
 
 ```sh
-IRIS_RELEASE_VERSION=0.7.0 \
+IRIS_RELEASE_VERSION=1.0.0 \
 IRIS_RELEASE_BUILD=1 \
 IRIS_RELEASE_OUTPUT=/absolute/path/to/new-output \
   apps/macos/package_release.sh --mode ad-hoc --dry-run

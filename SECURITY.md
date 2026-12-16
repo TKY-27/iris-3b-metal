@@ -16,8 +16,8 @@ out of public issues. Fixes are best effort for `main` and the latest release.
   `SHA256SUMS` and replaces its environment only after the new one passes a check.
 - Treat images and logs as private. Generated PNGs may include prompts and settings.
   The macOS app stores its library in `~/Library/Application Support/Iris`.
-- [Verify release checksums](docs/macos-updates.md) before first launch. The v0.6.1
-  app has an ad-hoc signature and no Apple notarization.
+- [Verify release checksums](docs/macos-updates.md) before first launch. Released
+  macOS builds use an ad-hoc signature without Apple notarization.
 
 ## Model files
 

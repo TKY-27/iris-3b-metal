@@ -195,7 +195,7 @@ final class EngineSetupTests: XCTestCase {
 
     // MARK: - Installer
 
-    func testInstallerParsesChecksumsAndVersions() {
+    func testInstallerParsesChecksumsAndVersions() throws {
         let sums = """
         \(String(repeating: "a", count: 64))  iris_3b_metal-0.6.1-py3-none-any.whl
         \(String(repeating: "B", count: 64)) *iris-engine-0.6.1-constraints.txt
@@ -212,7 +212,11 @@ final class EngineSetupTests: XCTestCase {
         XCTAssertEqual(EngineInstaller.pythonVersion("3.12\n")?.minor, 12)
         XCTAssertNil(EngineInstaller.pythonVersion("Python"))
         XCTAssertTrue(EngineInstaller.uvCandidates(home: "/Users/x").contains("/Users/x/.local/bin/uv"))
-        XCTAssertFalse(EngineInstaller.pythonCandidates().isEmpty)
+        let candidates = EngineInstaller.pythonCandidates()
+        func rank(_ name: String) -> Int? { candidates.firstIndex(of: "/opt/homebrew/bin/\(name)") }
+        // tested minors first: a new 3.15 often has no PyTorch wheels yet
+        XCTAssertLessThan(try XCTUnwrap(rank("python3.14")), try XCTUnwrap(rank("python3.11")))
+        XCTAssertLessThan(try XCTUnwrap(rank("python3.11")), try XCTUnwrap(rank("python3.15")))
     }
 
     func testInstallerFindsTheCheckoutTheAppWasBuiltIn() throws {
@@ -486,6 +490,81 @@ final class EngineSetupTests: XCTestCase {
         XCTAssertEqual(
             try FileManager.default.destinationOfSymbolicLink(atPath: target.appending(path: "bin/python").path), "/usr/bin/python3"
         )
+    }
+
+    /// Under `Application Support` pip and uv write a `/bin/sh` wrapper instead of a `#!` line, and
+    /// pip records the real path (`/private/var/...`). Every recorded form must follow the move,
+    /// and a failed swap or post-swap check must leave the previous environment in place.
+    func testInstallerRelocatesAnEnvironmentInAPathWithSpacesAndRollsBack() throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let base = URL(fileURLWithPath: folder + "/Application Support/Iris")
+        let target = base.appending(path: "Engine")
+        let staging = EngineInstaller.stagingFolder(for: target)
+        let bin = staging.appending(path: "bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("previous".utf8).write(to: target.appending(path: "marker"))
+        let realBase = EngineInstaller.realPath(base)
+        XCTAssertNotEqual(realBase, base.path)  // /var is /private/var: both forms are exercised
+        let realStaging = realBase + "/Engine.installing", realTarget = realBase + "/Engine"
+
+        func write(_ text: String, _ url: URL, mode: Int) throws {
+            try Data(text.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+        }
+        let wrapper = "#!/bin/sh\n'''exec' \"\(realStaging)/bin/python3.12\" \"$0\" \"$@\"\n' '''\nimport sys\n"
+        try write(wrapper, bin.appending(path: "iris-metal"), mode: 0o755)
+        try write("#!\(staging.path)/bin/python\nimport sys\n", bin.appending(path: "hf"), mode: 0o755)
+        try write("VIRTUAL_ENV='\(staging.path)'\n", bin.appending(path: "activate"), mode: 0o644)
+        try write("command = /usr/bin/python3 -m venv \(realStaging)\n", staging.appending(path: "pyvenv.cfg"), mode: 0o644)
+        let binary = Data([0xFF, 0xFE]) + Data(staging.path.utf8)
+        try binary.write(to: bin.appending(path: "native"))
+        try FileManager.default.createSymbolicLink(atPath: bin.appending(path: "python").path, withDestinationPath: "/usr/bin/python3")
+
+        let trashed = try XCTUnwrap(EngineInstaller.swap(staging, into: target))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        func read(_ path: String) throws -> String { try String(contentsOf: target.appending(path: path), encoding: .utf8) }
+        XCTAssertEqual(try read("bin/iris-metal"), "#!/bin/sh\n'''exec' \"\(realTarget)/bin/python3.12\" \"$0\" \"$@\"\n' '''\nimport sys\n")
+        XCTAssertEqual(try read("bin/hf"), "#!\(target.path)/bin/python\nimport sys\n")
+        XCTAssertEqual(try read("bin/activate"), "VIRTUAL_ENV='\(target.path)'\n")
+        XCTAssertEqual(try read("pyvenv.cfg"), "command = /usr/bin/python3 -m venv \(realTarget)\n")
+        XCTAssertEqual(try Data(contentsOf: target.appending(path: "bin/native")), binary)
+        let mode = try FileManager.default.attributesOfItem(atPath: target.appending(path: "bin/iris-metal").path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o755)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: target.appending(path: "bin/python").path), "/usr/bin/python3")
+
+        // The post-swap check failed: the new environment goes and the trashed one comes back.
+        EngineInstaller.restore(trashed, into: target)
+        XCTAssertEqual(try read("marker"), "previous")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appending(path: "bin").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trashed.path))
+
+        // A swap that cannot relocate (no bin folder) restores the previous environment itself.
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try EngineInstaller.swap(staging, into: target))
+        XCTAssertEqual(try read("marker"), "previous")
+    }
+
+    /// A venv moved after install from a path with a space still launches through its own Python.
+    func testMovedVirtualEnvironmentWithShellWrapperUsesSiblingPython() throws {
+        let folder = try scratchFolder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let bin = URL(fileURLWithPath: folder + "/Application Support/Iris/Engine/bin")
+        let script = bin.appending(path: "iris-metal")
+        try makeExecutable(bin.appending(path: "python").path)
+        let old = "/nonexistent/Application Support/Iris/Engine.installing/bin/python3.12"
+        for quote in ["\"", "'"] {  // pip quotes the path with ", uv with '
+            try Data("#!/bin/sh\n'''exec' \(quote)\(old)\(quote) \"$0\" \"$@\"\n' '''\nimport sys\n".utf8).write(to: script)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+            XCTAssertEqual(EngineController.scriptInterpreter(of: script), old)
+            let invocation = EngineController.launchInvocation(for: script, arguments: ["serve"])
+            XCTAssertEqual(invocation.executable.lastPathComponent, "python")
+            XCTAssertEqual(invocation.arguments, [script.path, "serve"])
+        }
+        // A wrapper whose interpreter still exists runs as is.
+        try Data("#!/bin/sh\n'''exec' '\(bin.path)/python' \"$0\" \"$@\"\n' '''\n".utf8).write(to: script)
+        XCTAssertEqual(EngineController.launchInvocation(for: script, arguments: ["serve"]).executable, script)
     }
 
     func testModelFolderPrefersThePinnedSnapshot() throws {

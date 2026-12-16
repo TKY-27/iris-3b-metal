@@ -125,6 +125,7 @@ struct DetailsVisibilityButton: View {
         Button(workspace.showsDetails ? String(localized: "Hide Details") : String(localized: "Show Details")) {
             workspace.toggleDetails()
         }
+        .disabled(workspace.showsControls)  // ⌘I must not change the window behind Settings
     }
 }
 

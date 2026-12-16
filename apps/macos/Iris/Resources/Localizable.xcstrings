@@ -718,7 +718,8 @@
         }
       }
     },
-    "Close": {
+    "framing.close": {
+      "comment": "Prompt adherence: the image follows the prompt closely. Not a button title.",
       "extractionState": "manual",
       "localizations": {
         "en": {
@@ -3876,7 +3877,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "停止"
+            "value": "停止済み"
           }
         }
       }
@@ -4914,7 +4915,7 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Irisのエンジンがまだインストールされていません。"
+            "value": "Irisエンジンがまだインストールされていません。"
           }
         }
       }

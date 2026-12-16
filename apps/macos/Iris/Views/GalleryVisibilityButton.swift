@@ -12,6 +12,7 @@ struct GalleryVisibilityButton: View {
         }
         .help(workspace.showsGallery ? String(localized: "Hide Gallery (⇧⌘G)") : String(localized: "Show Gallery (⇧⌘G)"))
         .accessibilityValue(workspace.showsGallery ? String(localized: "Visible") : String(localized: "Hidden"))
+        .disabled(workspace.showsControls)  // ⇧⌘G must not change the window behind Settings
     }
 }
 

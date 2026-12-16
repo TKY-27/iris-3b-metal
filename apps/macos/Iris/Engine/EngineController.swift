@@ -386,24 +386,32 @@ final class EngineController {
         return try await EngineClient(port: targetPort).health()
     }
 
-    /// Recovers moved Python virtual environments whose console script shebang still names the old path.
+    /// Recovers moved Python virtual environments whose console script still names the old interpreter.
     nonisolated static func launchInvocation(
         for executable: URL, arguments: [String], fileManager: FileManager = .default
     ) -> (executable: URL, arguments: [String]) {
-        if let handle = try? FileHandle(forReadingFrom: executable),
-           let head = try? handle.read(upToCount: 512),
-           let firstLine = String(decoding: head, as: UTF8.self).split(whereSeparator: \.isNewline).first,
-           firstLine.hasPrefix("#!") {
-            let shebang = firstLine.dropFirst(2).trimmingCharacters(in: .whitespaces)
-            let interpreter = String(shebang.split(whereSeparator: \.isWhitespace).first ?? "")
-            if !interpreter.isEmpty, interpreter != "/usr/bin/env", !fileManager.isExecutableFile(atPath: interpreter) {
-                let sibling = executable.deletingLastPathComponent().appending(path: "python")
-                if fileManager.isExecutableFile(atPath: sibling.path) {
-                    return (sibling, [executable.path] + arguments)
-                }
-            }
+        let sibling = executable.deletingLastPathComponent().appending(path: "python")
+        guard let interpreter = scriptInterpreter(of: executable), !interpreter.isEmpty, interpreter != "/usr/bin/env",
+              !fileManager.isExecutableFile(atPath: interpreter), fileManager.isExecutableFile(atPath: sibling.path)
+        else { return (executable, arguments) }
+        // Python runs the script directly, including pip's and uv's `/bin/sh` wrapper.
+        return (sibling, [executable.path] + arguments)
+    }
+
+    /// The interpreter a script names: its `#!` line or, for the `/bin/sh` wrapper pip and uv write
+    /// when the venv path has a space, the path after `exec'` (pip quotes it with `"`, uv with `'`).
+    nonisolated static func scriptInterpreter(of executable: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: executable), let head = try? handle.read(upToCount: 1024) else { return nil }
+        let lines = String(decoding: head, as: UTF8.self).split(whereSeparator: \.isNewline)
+        guard let first = lines.first, first.hasPrefix("#!") else { return nil }
+        let shebang = first.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        if shebang == "/bin/sh", lines.count > 1, lines[1].hasPrefix("'''exec'") || lines[1].hasPrefix("'exec'"),
+           let marker = lines[1].range(of: "exec'") {
+            let rest = lines[1][marker.upperBound...].drop(while: \.isWhitespace)
+            if let quote = rest.first, quote == "\"" || quote == "'" { return String(rest.dropFirst().prefix { $0 != quote }) }
+            return String(rest.prefix { !$0.isWhitespace })
         }
-        return (executable, arguments)
+        return String(shebang.split(whereSeparator: \.isWhitespace).first ?? "")
     }
 
     nonisolated static func canBindLoopback(port: Int) -> Bool {

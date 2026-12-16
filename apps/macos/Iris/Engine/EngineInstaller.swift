@@ -61,6 +61,8 @@ final class EngineInstaller {
                 phase = .finished
             } catch is CancellationError {
                 phase = .idle
+            } catch let error as URLError where error.code == .cancelled {
+                phase = .idle  // URLSession reports a cancelled download this way
             } catch {
                 phase = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             }
@@ -111,7 +113,8 @@ final class EngineInstaller {
         let python = staging.appending(path: "bin/python")
         switch toolchain {
         case let .uv(uv):
-            try await execute(uv, ["venv", "--python", ">=3.11", staging.path])
+            // 3.15 and later often lack PyTorch wheels; stay on the tested minors
+            try await execute(uv, ["venv", "--python", ">=3.12,<3.15", staging.path])
         case let .python(interpreter):
             try await execute(interpreter, ["-m", "venv", staging.path])
         }
@@ -128,13 +131,19 @@ final class EngineInstaller {
         try await execute(staging.appending(path: "bin/iris-metal"), ["--help"], quiet: true)
         try Task.checkCancellation()
         let replacing = FileManager.default.fileExists(atPath: target.path)
-        try Self.swap(staging, into: target)
+        let trashed = try Self.swap(staging, into: target)
         swapped = true
+        let executable = target.appending(path: "bin/iris-metal")
+        do {
+            try await execute(executable, ["--help"], quiet: true)
+        } catch {
+            // the relocated environment does not run (or the user cancelled): bring the old one back
+            Self.restore(trashed, into: target)
+            throw error
+        }
         if replacing {
             append(String(localized: "Moved the previous environment to the Trash."))
         }
-        let executable = target.appending(path: "bin/iris-metal")
-        try await execute(executable, ["--help"], quiet: true)
 
         step = .connect
         await engine.use(executable)
@@ -146,37 +155,69 @@ final class EngineInstaller {
     }
 
     /// Moves a verified environment from `staging` to `target`, sending the old one to the Trash,
-    /// and points the console scripts' interpreter lines at the new place: a venv records its
-    /// absolute path in them.
-    nonisolated static func swap(_ staging: URL, into target: URL, fileManager: FileManager = .default) throws {
+    /// and points its scripts at the new place. Returns where the old environment went, so a caller
+    /// whose later check fails can `restore` it.
+    @discardableResult
+    nonisolated static func swap(_ staging: URL, into target: URL, fileManager: FileManager = .default) throws -> URL? {
         var trashed: NSURL?
         if fileManager.fileExists(atPath: target.path) {
             try fileManager.trashItem(at: target, resultingItemURL: &trashed)
         }
         do {
             try fileManager.moveItem(at: staging, to: target)
+            try relocate(target, from: staging, fileManager: fileManager)
         } catch {
-            // put the working environment back before reporting the failure
-            if let trashed = trashed as URL? { try? fileManager.moveItem(at: trashed, to: target) }
+            restore(trashed as URL?, into: target, fileManager: fileManager)
             throw error
         }
-        try rewriteInterpreterLines(in: target.appending(path: "bin"), from: staging.path, to: target.path, fileManager: fileManager)
+        return trashed as URL?
     }
 
-    /// Replaces `old` with `new` at the start of every script's `#!` line in `bin`.
-    nonisolated static func rewriteInterpreterLines(in bin: URL, from old: String, to new: String, fileManager: FileManager = .default) throws {
-        let prefix = Data("#!\(old)/".utf8)
-        for file in try fileManager.contentsOfDirectory(at: bin, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey]) {
+    /// Removes a broken `target` and puts the environment `swap` trashed back in its place.
+    nonisolated static func restore(_ trashed: URL?, into target: URL, fileManager: FileManager = .default) {
+        guard let trashed else {
+            try? fileManager.removeItem(at: target)
+            return
+        }
+        guard fileManager.fileExists(atPath: trashed.path) else { return }  // emptied Trash: keep what is there
+        try? fileManager.removeItem(at: target)
+        try? fileManager.moveItem(at: trashed, to: target)
+    }
+
+    /// Rewrites the paths a venv records for itself after it moved from `old` to `new`: the
+    /// interpreter line of each console script (`#!...` or, when the path has a space, pip's and
+    /// uv's `/bin/sh` wrapper `'''exec' "..."`), the activate scripts and `pyvenv.cfg`. Tools may
+    /// record either the path as given or its real path (`/var` is `/private/var`); both are fixed.
+    nonisolated static func relocate(_ new: URL, from old: URL, fileManager: FileManager = .default) throws {
+        let parent = realPath(new.deletingLastPathComponent())
+        let replacements = [
+            (parent + "/" + old.lastPathComponent, parent + "/" + new.lastPathComponent),
+            (old.path, new.path),
+        ].filter { $0.0 != $0.1 }.sorted { $0.0.count > $1.0.count }  // longest first: one may contain the other
+        let bin = new.appending(path: "bin")
+        let config = new.appending(path: "pyvenv.cfg")
+        var files = try fileManager.contentsOfDirectory(at: bin, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+        if fileManager.fileExists(atPath: config.path) { files.append(config) }
+        for file in files {
             let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
             guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
-            let data = try Data(contentsOf: file)
-            guard data.starts(with: prefix) else { continue }
+            guard let text = String(data: try Data(contentsOf: file), encoding: .utf8) else { continue }  // binaries
+            let relocated = replacements.reduce(text) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+            guard relocated != text else { continue }
             let attributes = try fileManager.attributesOfItem(atPath: file.path)
-            try (Data("#!\(new)/".utf8) + data.dropFirst(prefix.count)).write(to: file, options: .atomic)
+            try Data(relocated.utf8).write(to: file, options: .atomic)
             if let permissions = attributes[.posixPermissions] {
                 try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
             }
         }
+    }
+
+    /// The path with every symlink resolved, as Python and uv record it. Foundation's
+    /// `resolvingSymlinksInPath` strips `/private` again, so it cannot be used here.
+    nonisolated static func realPath(_ url: URL) -> String {
+        guard let resolved = realpath(url.path, nil) else { return url.path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     // MARK: - Release files
@@ -233,9 +274,10 @@ final class EngineInstaller {
         ["/opt/homebrew/bin/uv", "\(home)/.local/bin/uv", "\(home)/.cargo/bin/uv", "/usr/local/bin/uv"]
     }
 
-    /// Python interpreters worth asking for their version, newest names first.
+    /// Python interpreters worth asking for their version: the tested minors newest first, then
+    /// later ones, which often lack PyTorch wheels when they are new.
     nonisolated static func pythonCandidates(fileManager: FileManager = .default) -> [String] {
-        let minors = (11...20).reversed().map { "python3.\($0)" }
+        let minors = (Array(testedPythonMinors.reversed()) + (testedPythonMinors.upperBound + 1...20).reversed()).map { "python3.\($0)" }
         let frameworks = "/Library/Frameworks/Python.framework/Versions"
         let installed = ((try? fileManager.contentsOfDirectory(atPath: frameworks)) ?? [])
             .filter { $0.hasPrefix("3.") }
@@ -250,6 +292,8 @@ final class EngineInstaller {
         return candidates
     }
 
+    nonisolated static let testedPythonMinors = 11...14
+
     /// "3.12" → (3, 12)
     nonisolated static func pythonVersion(_ text: String) -> (major: Int, minor: Int)? {
         let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
@@ -262,13 +306,16 @@ final class EngineInstaller {
         if let uv = uvCandidates(home: home).first(where: fileManager.isExecutableFile) {
             return .uv(URL(fileURLWithPath: uv))
         }
+        // A tested Python wins over a newer one found earlier (an unversioned `python3` may be 3.15).
+        var newer: URL?
         for path in pythonCandidates() where fileManager.isExecutableFile(atPath: path) {
             let output = try? await Self.output(of: URL(fileURLWithPath: path), ["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
-            if let version = output.flatMap(pythonVersion), version.major == 3, version.minor >= 11 {
-                return .python(URL(fileURLWithPath: path))
-            }
+            guard let version = output.flatMap(pythonVersion), version.major == 3, version.minor >= testedPythonMinors.lowerBound else { continue }
+            let url = URL(fileURLWithPath: path)
+            if testedPythonMinors.contains(version.minor) { return .python(url) }
+            if newer == nil { newer = url }
         }
-        return nil
+        return newer.map(Toolchain.python)
     }
 
     /// The source checkout this app was built in, if any: a folder above the app with the

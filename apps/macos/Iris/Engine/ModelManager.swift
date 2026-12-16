@@ -88,6 +88,8 @@ final class ModelManager {
     var problem: String?
 
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    /// The download request is on its way and `download` is not set yet; a second click must not start another.
+    @ObservationIgnored private var isStartingDownload = false
 
     func info(_ model: GenerationModel) -> ModelInfo? { catalog?.model(model.catalogID) }
 
@@ -129,7 +131,8 @@ final class ModelManager {
 
     /// Downloads `models` and what they need, then refreshes readiness.
     func startDownload(_ models: [String], client: EngineClient) {
-        guard download == nil else { return }
+        guard download == nil, !isStartingDownload else { return }
+        isStartingDownload = true
         problem = nil
         downloadTask = Task { await run(models, client: client) }
     }
@@ -144,6 +147,7 @@ final class ModelManager {
     private func run(_ models: [String], client: EngineClient) async {
         let job: String
         do {
+            defer { isStartingDownload = false }
             job = try await client.download(models)
         } catch {
             problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

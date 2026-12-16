@@ -264,7 +264,7 @@ enum AdherencePreset: Int, CaseIterable, Identifiable, Sendable {
         case .creative: String(localized: "Creative")
         case .loose: String(localized: "Loose")
         case .balanced: String(localized: "Balanced")
-        case .close: String(localized: "Close")
+        case .close: String(localized: "framing.close", defaultValue: "Close")
         case .literal: String(localized: "Literal")
         }
     }
