@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from iris3b.nn.embeddings import PixelEmbedder
+from iris_metal import kernels
 from iris_metal.kernels import (
     _largest_divisor_le,
     _library,
@@ -31,7 +34,30 @@ from iris_metal.kernels import (
 from iris_metal.text import _swap_halves
 from iris_metal.text import rms_norm as qwen_text_rms_norm
 
-requires_mps = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+requires_mps = pytest.mark.skipif(
+    not torch.backends.mps.is_available() or os.environ.get("IRIS_SKIP_GPU_TESTS") == "1",
+    reason="needs an Apple Silicon GPU",
+)
+
+
+@pytest.fixture
+def dispatches(monkeypatch):
+    """Record actual shader launches while running the real library."""
+    lib = _library()
+    calls = []
+
+    class Library:
+        def __getattr__(self, name):
+            shader = getattr(lib, name)
+
+            def launch(*args, **kwargs):
+                calls.append(name)
+                return shader(*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(kernels, "_library", Library)
+    return calls
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
@@ -159,6 +185,13 @@ def test_pixel_embed_norm_and_pixel_mlp_shared_workspace_slab():
     assert _bits(pix_out).equal(_bits(ref_p))
     assert _bits(got_h).equal(_bits(ref_h))
 
+    with pytest.raises(ValueError, match="mods"):
+        pixel_mlp_(pix_out, branch, mods, norm_w, fc1, fc2, next_w, 1e-6, out=mods.flatten()[:n].view(shape))
+    with pytest.raises(ValueError, match="4-aligned"):
+        pixel_embed_norm(x, embedder, torch.ones(17, device="mps")[1:], 1e-6, torch.bfloat16)
+    with pytest.raises(ValueError, match="distinct"):
+        pixel_embed_norm(x, embedder, norm_w, 1e-6, torch.bfloat16, pixels_out=slab[1 : n + 1].view(shape))
+
     # Partial byte overlap with pixels must be rejected
     bad_out = slab[16 : 16 + n].view(shape)
     with pytest.raises(ValueError, match="distinct"):
@@ -243,7 +276,8 @@ def test_pixel_mlp_final_out_and_tiled_patch_offset(device):
     "batch,n_q,n_kv",
     [(1, 1, 1), (1, 17, 19), (1, 37, 32), (1, 37, 37), (2, 73, 73), (1, 135, 141), (1, 45, 73)],
 )
-def test_flash_attn_gqa_gated_trunk_single_stream(attn_dtype, out_dtype, batch, n_q, n_kv):
+@torch.no_grad()
+def test_flash_attn_gqa_gated_trunk_single_stream(dispatches, attn_dtype, out_dtype, batch, n_q, n_kv):
     """NAX GQA-4 single-stream gated attention (including image_only N_q < N_kv) matches FP32 reference."""
     assert flash_attn_gqa_gated_ is flash_attn_gqa_gated
     gen = torch.Generator().manual_seed(100 + batch + n_q)
@@ -268,12 +302,15 @@ def test_flash_attn_gqa_gated_trunk_single_stream(attn_dtype, out_dtype, batch, 
     tol = 6e-3 if torch.bfloat16 in (attn_dtype, out_dtype) else 1.5e-3
     assert rel_l2 < tol, f"rel_l2={rel_l2:.5f}, max_diff={diff.max().item():.5f}"
     assert diff.max().item() < (2e-2 if torch.bfloat16 in (attn_dtype, out_dtype) else 5e-3)
+    if has_nax():
+        assert any(name.startswith("fa_nax_20_5_gated_") for name in dispatches), dispatches
 
 
 @requires_mps
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_flash_attn_gqa_gated_dual_stream_split(batch, dtype):
+@torch.no_grad()
+def test_flash_attn_gqa_gated_dual_stream_split(dispatches, batch, dtype):
     """Dual-stream split (gate_y + gate_x) with non-16-aligned n_text matches single-stream bit-for-bit."""
     gen = torch.Generator().manual_seed(200 + batch)
     n_text, n_img = 23, 54  # 23 straddles the 16-row Q-tile boundary!
@@ -283,20 +320,23 @@ def test_flash_attn_gqa_gated_dual_stream_split(batch, dtype):
     k = (torch.randn(batch, n_tot, h_kv, d, generator=gen) * 0.5).to("mps", dtype)
     v = (torch.randn(batch, n_tot, h_kv, d, generator=gen) * 0.5).to("mps", dtype)
     gate_full = torch.randn(batch, n_tot, h_q * d, generator=gen).to("mps", dtype)
-    gate_y = gate_full[:, :n_text].contiguous()
-    gate_x = gate_full[:, n_text:].contiguous()
+    gate_y = gate_full[:, :n_text].clone(memory_format=torch.contiguous_format)
+    gate_x = gate_full[:, n_text:].clone(memory_format=torch.contiguous_format)
 
     expected = flash_attn_gqa_gated(q, k, v, gate_logits=gate_full)
     got_y, got_x = flash_attn_gqa_gated(q, k, v, gate_y=gate_y, gate_x=gate_x)
     assert got_y is gate_y and got_x is gate_x
     assert _bits(got_y).equal(_bits(expected[:, :n_text].contiguous()))
     assert _bits(got_x).equal(_bits(expected[:, n_text:].contiguous()))
+    if has_nax():
+        assert any(name.startswith("fa_nax_20_5_dual_") for name in dispatches), dispatches
 
 
 @requires_mps
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("n", [19, 71, 263])
-def test_flash_attn_pit_mha_ungated_and_strided_qkv_v(dtype, n):
+@torch.no_grad()
+def test_flash_attn_pit_mha_ungated_and_strided_qkv_v(dispatches, dtype, n):
     """PiT MHA (H=10/10, gate=None) writes contiguous [B, N, 1280] directly and accepts strided qkv[..., 2*W:]."""
     gen = torch.Generator().manual_seed(300 + n)
     batch, heads, d = 2, 10, 128
@@ -323,6 +363,59 @@ def test_flash_attn_pit_mha_ungated_and_strided_qkv_v(dtype, n):
     diff = (got.float() - ref).abs()
     rel_l2 = (diff.norm() / ref.norm()).item()
     assert rel_l2 < (6e-3 if dtype == torch.bfloat16 else 1.5e-3)
+    if has_nax():
+        assert any(name.startswith("fa_nax_10_10_ungated_v3_") for name in dispatches), dispatches
+
+
+@requires_mps
+@torch.no_grad()
+def test_flash_attn_materializes_expanded_values(dispatches):
+    gen = torch.Generator().manual_seed(345)
+    q, k = torch.randn(2, 1, 35, 10, 128, generator=gen).to("mps", torch.bfloat16).unbind()
+    v = torch.randn(1, 1, 1280, generator=gen).to("mps", q.dtype).expand(1, 35, -1)
+    assert v.stride(1) == 0
+    expected = flash_attn_gqa_gated(q, k, v.contiguous())
+    actual = flash_attn_gqa_gated(q, k, v)
+    assert _bits(actual).equal(_bits(expected))
+    if has_nax():
+        assert sum(name.startswith("fa_nax_") for name in dispatches) == 2
+
+
+@requires_mps
+@pytest.mark.parametrize("scale", [0.0, -0.1, float("nan"), float("inf")])
+@torch.no_grad()
+def test_flash_attn_unsupported_scales_use_sdpa(dispatches, scale):
+    gen = torch.Generator().manual_seed(351)
+    q, k, v = torch.randn(3, 1, 17, 10, 128, generator=gen).to("mps", torch.float16).unbind()
+    expected = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=scale
+    )
+    actual = flash_attn_gqa_gated(q, k, v, scale=scale)
+    assert not dispatches
+    torch.testing.assert_close(actual, expected.transpose(1, 2).flatten(2), atol=0, rtol=0, equal_nan=True)
+
+
+@requires_mps
+@torch.no_grad()
+def test_non_nax_attention_copies_directly_from_sdpa(monkeypatch):
+    monkeypatch.setattr(kernels, "has_nax", lambda: False)
+    gen = torch.Generator().manual_seed(364)
+    q, k, v = torch.randn(3, 2, 19, 10, 128, generator=gen).to("mps", torch.float16).unbind()
+    sdpa = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+    expected = sdpa.transpose(1, 2).flatten(2).bfloat16()
+    out = torch.empty_like(expected)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", lambda *args, **kwargs: sdpa)
+    copies = []
+    original = torch.Tensor.copy_
+
+    def copy(dst, src, *args, **kwargs):
+        copies.append((dst.data_ptr(), src.data_ptr(), src.stride()))
+        return original(dst, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    assert flash_attn_gqa_gated(q, k, v, out=out) is out
+    assert copies == [(out.data_ptr(), sdpa.data_ptr(), sdpa.transpose(1, 2).stride())]
+    assert _bits(out).equal(_bits(expected))
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
@@ -359,6 +452,31 @@ def test_flash_attn_gqa_gated_fallback_arbitrary_shapes(device):
 # ---------------------------------------------------------------------------
 # 3. qk_norm_rope_nhd & qk_norm_rope_pair
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
+def test_qk_pair_rejects_overlapping_outputs(device):
+    x = torch.zeros(1, 2, 256, device=device)
+    gain = torch.ones(128, device=device)
+    cis = torch.ones(2, 64, 2, device=device)
+    slab = torch.empty(1, 3, 1, 128, device=device)
+    with pytest.raises(ValueError, match="q_out and k_out must not overlap"):
+        qk_norm_rope_pair(x, gain, gain, cis, 1e-6, 1e-6, 1, 1, q_out=slab[:, :2], k_out=slab[:, 1:])
+
+
+@requires_mps
+@pytest.mark.parametrize("batch,n", [(0, 4), (1, 0)])
+@torch.no_grad()
+def test_empty_inputs_skip_metal_dispatch(dispatches, batch, n):
+    x = torch.empty(batch, n, 2560, device="mps", dtype=torch.float16)
+    gain = torch.ones(128, device="mps")
+    cis = torch.ones(n, 64, 2, device="mps")
+    q, k = qk_norm_rope_pair(x, gain, gain, cis, 1e-6, 1e-6, 10, 10)
+    assert q.shape == k.shape == (batch, n, 10, 128)
+    gate = torch.empty(batch, n, 1280, device="mps", dtype=q.dtype)
+    assert kernels.gated_attn_transpose_(gate, q.transpose(1, 2)) is None
+    assert flash_attn_gqa_gated(q, k, k, gate) is gate
+    assert not dispatches
+
+
 def test_largest_divisor_le():
     assert _largest_divisor_le(20, 8) == 5
     assert _largest_divisor_le(10, 8) == 5
@@ -411,6 +529,7 @@ def test_qk_norm_rope_nhd_2aligned_fallback():
 # 4. Exhaustive 65,536 BF16 sweeps for branchless GELU and ILP=2 silu_mul_
 # ---------------------------------------------------------------------------
 @requires_mps
+@torch.no_grad()
 def test_exhaustive_65536_bf16_branchless_gelu_and_silu_mul():
     """Verify 0 mismatches across ALL 65,536 BF16 bit patterns (incl. -0.0, +0.0, NaN, +-Inf, subnormals)."""
     all_bits = torch.arange(65536, dtype=torch.int32).to(torch.int16)
@@ -495,6 +614,7 @@ def test_exhaustive_65536_bf16_branchless_gelu_and_silu_mul():
 @pytest.mark.parametrize("device", ["cpu", pytest.param("mps", marks=requires_mps)])
 @pytest.mark.parametrize("width", [2560, 128, 64, 100])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.no_grad()
 def test_qwen_rms_norm_and_residual(device, width, dtype):
     """qwen_rms_norm and qwen_residual_rms_norm_ match text.py:42-44 across 2560, 128, and arbitrary widths."""
     gen = torch.Generator().manual_seed(600 + width)
@@ -527,6 +647,7 @@ def test_qwen_rms_norm_and_residual(device, width, dtype):
 @pytest.mark.parametrize("batch", [1, 2, 3])
 @pytest.mark.parametrize("head_dim", [128, 64])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.no_grad()
 def test_qwen_qk_norm_rope_exact(device, batch, head_dim, dtype):
     """qwen_qk_norm_rope_ matches qwen_rms_norm + text.py Neox split-half RoPE bit-for-bit."""
     gen = torch.Generator().manual_seed(700 + batch + head_dim)
@@ -568,7 +689,8 @@ def test_qwen_qk_norm_rope_exact(device, batch, head_dim, dtype):
 @requires_mps
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("shape", [(1, 137, 77, 199), (2, 70, 256, 300)])
-def test_swiglu_up_nax_correctness_and_boundaries(dtype, shape):
+@torch.no_grad()
+def test_swiglu_up_nax_correctness_and_boundaries(dispatches, dtype, shape):
     """swiglu_up_nax handles interior + non-multiple-of-64/32 boundary tiles and explicit out=."""
     batch, tokens, k_in, n_out = shape
     gen = torch.Generator().manual_seed(800 + tokens + n_out)
@@ -589,12 +711,15 @@ def test_swiglu_up_nax_correctness_and_boundaries(dtype, shape):
     got_b = swiglu_up_nax(x, w1, w3, b1=b1, b3=b3)
     ref_b = silu_mul_(F.linear(x, w1, b1), F.linear(x, w3, b3))
     assert _bits(got_b).equal(_bits(ref_b))
+    if has_nax() and k_in % 32 == 0:
+        assert any(name.startswith("swiglu_up_nax_") for name in dispatches), dispatches
 
 
 @requires_mps
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("m_rows", [1, 8, 20, 32, 40, 48, 49, 64])
-def test_swiglu_up_nax_small_m_fast_path_bitwise(dtype, m_rows):
+@torch.no_grad()
+def test_swiglu_up_nax_small_m_fast_path_bitwise(dispatches, dtype, m_rows):
     """Small-M 32x64x32 (M<=48) and crossover 64x64x32 (M>48) NAX SwiGLU match F.linear + silu_mul_ bitwise."""
     gen = torch.Generator().manual_seed(850 + m_rows)
     k_in, n_out = 256, 199
@@ -605,6 +730,35 @@ def test_swiglu_up_nax_small_m_fast_path_bitwise(dtype, m_rows):
     ref = silu_mul_(F.linear(x, w1), F.linear(x, w3))
     got = swiglu_up_nax(x, w1, w3)
     assert _bits(got).equal(_bits(ref))
+    if has_nax():
+        prefix = "swiglu_up_nax_32x64_" if m_rows <= 48 else "swiglu_up_nax_" + kernels._SHORT_TYPES[dtype]
+        assert any(name.startswith(prefix) for name in dispatches), dispatches
+
+
+@requires_mps
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.no_grad()
+def test_non_nax_swiglu_projects_into_workspace(monkeypatch, bias, dtype):
+    monkeypatch.setattr(kernels, "has_nax", lambda: False)
+    gen = torch.Generator().manual_seed(899)
+    x = torch.randn(2, 17, 128, generator=gen).to("mps", dtype)
+    w1, w3 = torch.randn(2, 192, 128, generator=gen).to("mps", dtype).unbind()
+    b1, b3 = torch.randn(2, 192, generator=gen).to("mps", dtype).unbind() if bias else (None, None)
+    expected = silu_mul_(F.linear(x, w1, b1), F.linear(x, w3, b3))
+    out = torch.empty_like(expected)
+    targets = []
+    project = torch.addmm if bias else torch.mm
+
+    def record(*args, **kwargs):
+        targets.append(kwargs["out"].data_ptr())
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "addmm" if bias else "mm", record)
+    monkeypatch.setattr(torch.Tensor, "copy_", lambda *args: pytest.fail("unexpected workspace copy"))
+    assert swiglu_up_nax(x, w1, w3, b1=b1, b3=b3, out=out) is out
+    assert targets == [out.data_ptr()]
+    assert _bits(out).equal(_bits(expected))
 
 
 def test_swiglu_up_nax_cpu_fallback():
@@ -615,6 +769,18 @@ def test_swiglu_up_nax_cpu_fallback():
     got = swiglu_up_nax(x, w1, w3)
     ref = F.silu(F.linear(x, w1)) * F.linear(x, w3)
     torch.testing.assert_close(got, ref)
+
+
+@torch.no_grad()
+def test_swiglu_output_does_not_clobber_unread_bias():
+    gen = torch.Generator().manual_seed(901)
+    x = torch.randn(3, 32, generator=gen)
+    w1, w3 = torch.randn(2, 48, 32, generator=gen).unbind()
+    out = torch.randn(3, 48, generator=gen)
+    bias = out[0]
+    expected = F.silu(F.linear(x, w1)) * F.linear(x, w3, bias)
+    assert swiglu_up_nax(x, w1, w3, b3=bias, out=out) is out
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @requires_mps

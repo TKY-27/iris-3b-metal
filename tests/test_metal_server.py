@@ -828,6 +828,30 @@ def test_idle_unload_starts_after_last_job_and_releases_task(monkeypatch):
         runner.close()
 
 
+def test_idle_unload_failure_keeps_worker_serving(monkeypatch, caplog):
+    models = Models(FakePipeline(), None)
+    failed = threading.Event()
+    unload = models.unload_all
+
+    def fail_once():
+        if not failed.is_set():
+            failed.set()
+            raise RuntimeError("transient unload failure")
+        unload()
+
+    monkeypatch.setattr(models, "unload_all", fail_once)
+    runner = JobRunner(models, 2, idle_unload=0.01)
+    try:
+        assert failed.wait(5)
+        job = runner.submit("test", {}, lambda job: b"recovered")
+        with runner.lock:
+            assert runner.lock.wait_for(lambda: job.status == "done", 5)
+        assert job.png == b"recovered" and runner.worker.is_alive()
+        assert "transient unload failure" in caplog.text
+    finally:
+        runner.close()
+
+
 def test_close_cancels_queue_and_joins_before_returning():
     import queue
 

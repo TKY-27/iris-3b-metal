@@ -37,13 +37,17 @@ each session. Measure a fresh baseline before making claims about current code.
 
 | Session | Evidence |
 | --- | --- |
+| v1.0.0 M5 verification (`a910a7d` vs `e20d174`) | Turbo at 1024² in BAAB order (B = v1.0.0). The two B processes recorded four warm repeats (6.69–6.96 s), two changed prompts (7.05–7.37 s) and two cold calls (8.09–8.23 s). Peak physical memory reached 6.45 GiB before changing prompts and 7.46 GiB afterward. One paired 10-step Original run peaked at 7.79 GiB. Zero swapouts and 0 B live MPS allocation after unload. |
 | v0.7.0 M5 verification (`3925224`) | Unified `MetalIris` Turbo (`6.96–7.04 s` warm repeat, `8.27 s` changed prompt, `9.62–10.10 s` cold at `1024²`; `6.79 s` warm at `1344 × 768`), `0.73–1.24 s` `preadv` Qwen streaming with prefix KV cache, `1.09 s` Turbo / `2.02 s` Original `dit_load` (`0` swapouts), `0 B` unloaded MPS allocation, and 512² FP32 oracle parity (`relative_l2` 0.0569 at step 0 vs 0.0780 upstream BF16). |
 | [v0.6.0 release audit](optimization-2026-10-18.md#independent-release-audit--2026-10-19) | Turbo with real Qwen, Original, CLI startup and exactness checks. Raw audit captures are external. |
 | [v0.5.0 release](release-0.5.0.md) | Original and Turbo, including the rejected FP16 candidate and [raw results](results/2026-10-14-release/) |
 | [October 11](results/2026-10-11/) | Original pipeline and saved-fixture comparisons below. [Historical commands](results/2026-10-11/commands.sh) predate output overwrite protection. |
 
-Hardware and software for these sessions were an M5 MacBook Pro (24 GiB, 10-core GPU),
-macOS 27.0.1, Python 3.14.8, PyTorch 2.14.1 and Transformers 5.19.0 on AC power.
+The v1.0.0 session (`2026-12-16-v100-cycle2-clean`) used macOS 27.2.1 and Python 3.14.11.
+The earlier October sessions used macOS 27.0.1 and Python 3.14.8. The M5 MacBook Pro
+(24 GiB, 10-core GPU) ran PyTorch 2.14.1 and Transformers 5.19.0 on AC power.
+Cold calls in the v1.0.0 session start at the first pipeline request, after Python imports
+and pipeline construction. They include tokenizer setup, text encoding and checkpoint loading.
 
 Pinned checkpoints across sessions: Original `speridlabs/iris-3b` @ `7445443` (SHA-256 `a90e1f4c197bac8491f82078def68884b6a3527ea7fc97a693e3e367372aa80f`), Official Turbo @ `adc05b9` (SHA-256 `7148dbba3117567e34c86fadaae6e10325feb2c0ff3f43fe4938c15c75b356e1`), and `Qwen/Qwen3-VL-4B-Instruct` @ `ebb281e`.
 
@@ -103,6 +107,7 @@ See also the [v0.6.0 experiments](optimization-2026-10-18.md#rejected-inconclusi
 
 | Candidate | Reason |
 | --- | --- |
+| Overlapped Qwen + DiT async loading | Eight reader threads contended for NVMe and virtual memory on M5. Loading took 2.85 s against 1.33 s sequentially and added 0.89 GiB to peak physical memory. |
 | [FP16 Turbo](release-0.5.0.md#quality-review) | Faster with better mean LPIPS, but misspelled FRESH BREAD on seed 1. |
 | CFG difference reuse or interval (0, 0.95) | Skipped 3–8 unconditional passes and damaged sign text. |
 | Reuse of blocks 2–21 | No cache hits at thresholds 0.01, 0.03 or 0.05 over 10 and 20 steps. |

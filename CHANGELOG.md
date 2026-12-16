@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.0.0](https://github.com/TKY-27/iris-3b-metal/releases/tag/v1.0.0) — 2026-12-16
+
+- On Metal 4.0 / Apple10, run token-major NAX FlashAttention for GQA and MHA without
+  transpose copies. Stream K/V directly from device memory in 32-token blocks (`BK=32`)
+  and fuse single- and dual-stream sigmoid gates. Fuse both SwiGLU projections with
+  64×64×32 tiles or 32×64×32 tiles for small inputs.
+- Unroll width-2560 row norms in registers without spills. The branchless BF16 GELU
+  matched the reference across all 65,536 bit patterns. Check SIMD width 32 at runtime
+  and write eligible M1–M4 SwiGLU and attention results directly into caller buffers.
+- Reuse a single 256-byte-aligned workspace and tile PiT adaLN modulation. In paired
+  M5 runs against v0.7.0, peak physical memory fell by 1.99 GiB for the first Turbo
+  request and 2.51 GiB for Original with 10 CFG steps.
+- Skip initialization of meta weights and load safetensors directly into shared MPS
+  memory with `torch.mps._host_alias_storage` and `F_NOCACHE` where available. Stream
+  Qwen3-VL through three slots with four `preadv` workers and share a `TextCache` across
+  compatible models. On M5, direct `tokenizers.Tokenizer` setup took about 80 ms and
+  encoding a new prompt with Turbo resident took 306–309 ms.
+- Extend HTTP API v1 with `POST /v1/unload` and health fields `supports_unload` and
+  `idle_unload_seconds`. Add `iris-metal serve --idle-unload` and `--parent-pid`
+  (`IRIS_PARENT_PID`). Budget 256 MiB for finished PNGs, retaining the newest result
+  even if oversized. Replace the home directory with `~` in PNG checkpoint paths.
+- Open the Mac app’s five-page Settings & Controls modal in the current window with
+  `⌘,` or the bottom-left button. Adjust depth and upscale options (`max_side`, `budget`,
+  `color_fix`), release GPU memory or set an idle timer. Specular highlights on gallery
+  cards follow the pointer.
+- Support 1.x engines and stage installations with rollback on failure. Refine all
+  419 English and Japanese localization keys.
+
 ## [0.7.0](https://github.com/TKY-27/iris-3b-metal/releases/tag/v0.7.0) — 2026-12-16
 
 - Unify BF16 Turbo and Original on `MetalIris`, fusing post-norm gated residuals with next-branch

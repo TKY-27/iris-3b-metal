@@ -1,10 +1,51 @@
 import os
+import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
-SCRIPT = Path(__file__).resolve().parents[1] / "apps/macos/package_release.sh"
+import iris_metal
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "apps/macos/package_release.sh"
+
+
+def test_release_version_matches_engine_and_latest_changelog_entry():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["version"] == iris_metal.__version__ == "1.0.0"
+    latest = re.search(r"^## \[([^\]]+)\]", (ROOT / "CHANGELOG.md").read_text(), re.MULTILINE)
+    assert latest and latest[1] == project["version"]
+
+
+@pytest.mark.parametrize("python", ["3.11", "3.14"])
+def test_macos_pins_satisfy_engine_dependencies(python):
+    env = {
+        "python_version": python,
+        "python_full_version": f"{python}.0",
+        "sys_platform": "darwin",
+        "platform_system": "Darwin",
+        "platform_machine": "arm64",
+    }
+
+    def active(requirements):
+        for line in requirements:
+            if clean := line.partition("#")[0].strip():
+                req = Requirement(clean)
+                if req.marker is None or req.marker.evaluate(env):
+                    yield req
+
+    constraints = (ROOT / "apps/macos/engine-constraints.txt").read_text().splitlines()
+    pins = {canonicalize_name(req.name): req for req in active(constraints)}
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    for dep in active(project["dependencies"]):
+        pin = pins.get(canonicalize_name(dep.name))
+        assert pin is not None, f"missing engine constraint for {dep}"
+        (spec,) = pin.specifier
+        assert spec.operator == "==" and spec.version in dep.specifier, (pin, dep)
 
 
 def package(tmp_path, mode, **overrides):

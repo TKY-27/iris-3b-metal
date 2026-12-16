@@ -176,6 +176,12 @@ class IrisPipeline:
     def _encodings(self):
         return self.text_cache.encodings
 
+    @_encodings.setter
+    def _encodings(self, value):
+        if value is not self.text_cache.encodings:
+            self.text_cache.encodings.clear()
+            self.text_cache.encodings.update(value)
+
     @property
     def _text_encoder(self):
         return self.text_cache.encoder

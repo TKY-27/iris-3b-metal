@@ -15,7 +15,7 @@ source .venv/bin/activate
 python -m pip install -e ".[dev]"
 ruff check .
 ruff format --check .
-HF_HUB_OFFLINE=1 python -m pytest -q tests/test_metal_*.py tests/test_compare_runs.py
+HF_HUB_OFFLINE=1 python -m pytest -q tests/test_metal_*.py tests/test_compare_runs.py tests/test_invariants_properties.py
 ```
 
 For the full suite, including upstream training tests, install the training dependencies.

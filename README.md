@@ -23,12 +23,13 @@ encoder one layer at a time and keeps one diffusion model resident.
 ## Get started
 
 You need an Apple Silicon Mac running macOS 15 or later. Testing covered an M5 with 24 GB of
-memory on macOS 27.0.1. macOS 15 and 16 GB Macs remain untested.
+memory on macOS 27.2.1. macOS 15 and 16 GB Macs remain untested.
 
 **Mac app** — [Install Iris](docs/macos-updates.md). The app discovers existing engines
 automatically, includes a one-click engine installer and in-app model downloader, and offers a
-free aspect-ratio Canvas Studio. The release app is ad-hoc signed and unnotarized; verify the
-downloads before opening it.
+free aspect-ratio Canvas Studio. Press `⌘,` to open Settings & Controls in the same window.
+There you can release GPU memory or set an idle timer. The release app is ad-hoc signed and unnotarized.
+Verify the downloads before opening it.
 
 **Command line** — Use Python 3.11 or later in a virtual environment.
 
@@ -87,14 +88,23 @@ or instruction-based edits.
 
 ## Performance
 
-On an M5 MacBook Pro (24 GB RAM, macOS 27.2.1, Python 3.14.11, PyTorch 2.14.1, AC power), a
-1024 × 1024 Turbo request through `IrisPipeline` took **6.96–7.04 s** warm with a repeated prompt,
-**8.27 s** warm with a changed prompt (including 0.73–1.24 s streamed Qwen3-VL-4B encoding with
-prefix KV caching), and **9.62–10.10 s** cold from launch (including 1.09–1.17 s checkpoint load).
-Loading the 12 GB FP32 Original checkpoint into mixed GPU precision took **2.02 s** with **0 swapouts**,
-and `pipe.unload()` released MPS allocations to **0 bytes**. These pipeline times exclude HTTP and
-app storage. The [benchmark guide](benchmarks/README.md) covers measurement limits, quality checks
-and how to establish a new baseline for your checkout.
+In [paired measurements](benchmarks/README.md#historical-results) on an M5 MacBook Pro
+(24 GB RAM, 10-core GPU, macOS 27.2.1, Python 3.14.11, PyTorch 2.14.1, AC power),
+four-step Turbo at 1024 × 1024 took the following times through `IrisPipeline`.
+
+| Request | Time | Included work |
+| --- | ---: | --- |
+| Repeated prompt, warm | **6.69–6.96 s** | Cached prompt and resident diffusion model |
+| Changed prompt, warm | **7.05–7.37 s** | 0.31 s to stream Qwen3-VL-4B with the diffusion model resident |
+| First request, cold | **8.09–8.23 s** | 0.08 s tokenizer setup, 0.36–0.46 s prompt encoding and 0.88 s to load the 6 GB checkpoint |
+
+Turbo peaked at **6.45 GiB** of physical memory across first and repeated requests and
+**7.46 GiB** on a changed prompt. A warm repeat at 1344 × 768 took **6.68 s**.
+
+Loading Original’s 12 GB FP32 checkpoint into mixed GPU precision took **1.78 s**.
+Physical memory peaked at **7.79 GiB** over 10 CFG steps. The runs recorded **0 swapouts**,
+and live MPS allocations fell to **0 bytes** after `pipe.unload()`. Timings start at the
+pipeline call and exclude Python startup, imports, HTTP and saving the image.
 
 ## Project
 

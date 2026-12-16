@@ -34,6 +34,7 @@ import inspect
 import io
 import itertools
 import json
+import logging
 import math
 import os
 import queue
@@ -463,7 +464,10 @@ class JobRunner:
                     timeout = self.idle_unload if self.idle_unload and self.models.resident else None
                     if not self.lock.wait_for(lambda: self._pending or self.closed, timeout):
                         if self.models.resident:
-                            self.models.unload_all()
+                            try:
+                                self.models.unload_all()
+                            except Exception:
+                                logging.getLogger(__name__).exception("Idle model unload failed")
                         continue
                     if self.closed:
                         return

@@ -1127,6 +1127,63 @@ def test_the_queue_is_a_bounded_fifo_whose_cancelled_places_free_at_once(seed):
     assert len({job.id for job in [first, *waiting, *cancelled]}) == 1 + len(waiting) + len(cancelled)
 
 
+@seeded(10)
+def test_model_switches_share_prompt_lru_across_cancellation_and_unload(seed, tmp_path, monkeypatch):
+    """Switching or unloading discards the network, but both models see the same successful encodings."""
+    rng = random.Random(seed)
+    capacity = rng.randint(2, 5)
+    monkeypatch.setattr(IrisPipeline, "ENCODING_CACHE_SIZE", capacity)
+    monkeypatch.setattr(pipeline, "release_memory", lambda: None)
+    monkeypatch.setattr(server, "release_memory", lambda: None)
+    monkeypatch.setattr(pipeline, "load_dit", lambda *args, **kwargs: object())
+    monkeypatch.setattr(IrisPipeline, "_make_engine", lambda self, dit: dit)
+    original = make_pipeline(tmp_path, monkeypatch)
+    (tmp_path / "distill.yaml").write_text(
+        "dmd: {sigmas: [1.0, 0.938, 0.833, 0.625], deterministic: true, method: tdm}"
+    )
+    models = Models(original, None, lambda name: IrisPipeline(tmp_path, device="cpu"))
+    misses = []
+
+    class Encoder(LengthEncoder):
+        def encode(self, texts, raise_if_cancelled=None):
+            if raise_if_cancelled:
+                raise_if_cancelled()
+            misses.extend(texts)
+            return super().encode(texts)
+
+    def cancel():
+        raise server.Cancelled
+
+    monkeypatch.setattr(pipeline, "StreamingQwen3VLEncoder", Encoder)
+    prompts = ["a" * n for n in range(1, capacity + 4)]
+    lru = prompts[:capacity]
+    original.encode(lru)
+    turbo = models.text_to_image("turbo")
+    assert turbo.model == "turbo" and turbo.text_cache is original.text_cache
+    for step in range(24):
+        name = "turbo" if step % 2 == 0 else "original"
+        pipe = models.text_to_image(name)
+        if step % 5 == 1:
+            with pytest.raises(server.Cancelled):
+                pipe._prepare(["cancel"], raise_if_cancelled=cancel)
+            assert list(pipe._encodings) == lru and models.loaded_model is None
+        prompt = prompts[-1] if step == 0 else rng.choice(prompts)
+        before = len(misses)
+        (entry,), engine = pipe._prepare([prompt])
+        assert entry[0].item() == len(prompt)
+        assert len(misses) - before == int(prompt not in lru)
+        if prompt in lru:
+            lru.remove(prompt)
+        lru = [*lru, prompt][-capacity:]
+        assert list(original._encodings) == list(turbo._encodings) == lru
+        assert models.loaded_model == name
+        if step % 4 == 2:
+            models.unload_all()
+            assert models.resident is None
+            cached, reloaded = pipe._prepare([prompt])
+            assert cached[0] is entry and reloaded is not engine and models.loaded_model == name
+
+
 @seeded(15)
 def test_at_most_one_network_is_resident_across_any_switch_sequence(seed, monkeypatch):
     """A 24 GB Mac holds one network. Whatever order generation models and task models are

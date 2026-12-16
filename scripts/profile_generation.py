@@ -139,7 +139,7 @@ def main():
         spec.loader.exec_module(module)
         head = module.IrisPipeline(args.checkpoint)
         head._engine = pipe._engine
-        head._encodings = pipe._encodings
+        head.text_cache = pipe.text_cache
         start = time.perf_counter()
         baseline = head([args.prompt], height=height, width=width, steps=args.steps, seed=args.seed)[0]
         results["head_comparison"] = {

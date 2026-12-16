@@ -70,19 +70,21 @@ def test_encoder_releases_slots_before_emptying_pool(monkeypatch, fail):
 
 def test_cold_meta_init_avoids_symbolic_imports_and_restores_factories():
     script = """
-import sys, time, torch
+import sys, torch
 from iris3b.config import ModelConfig
 from iris_metal.loading import _fast_meta_init, IrisDiT
 cfg = ModelConfig()
-start = time.perf_counter()
+calls = []
+torch.nn.Linear.reset_parameters = lambda self: calls.append("linear")
+torch.nn.Conv2d.reset_parameters = lambda self: calls.append("conv")
+IrisDiT.initialize_weights = lambda self: calls.append("dit")
 with _fast_meta_init(), torch.device("meta"):
     model = IrisDiT(cfg)
-elapsed = time.perf_counter() - start
+assert calls == [], calls
 assert all(t.is_meta for t in model.parameters())
 assert "torch._dynamo" not in sys.modules and "sympy" not in sys.modules
 with torch.device("meta"):
     assert torch.randn(1).is_meta
-print(elapsed)
 """
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
@@ -93,7 +95,6 @@ print(elapsed)
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
-    assert float(result.stdout) < 0.030
 
 
 def test_meta_patch_restores_after_exception_and_preserves_cpu_rng():
@@ -258,6 +259,42 @@ def test_cancelled_direct_load_joins_workers_and_releases_shared_aliases(tmp_pat
     assert refs and all(ref() is None for ref in refs)
 
 
+@requires_mps
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_failed_worker_traceback_releases_shared_tensors(tmp_path, monkeypatch, dtype):
+    model = torch.nn.Linear(16, 8)
+    _save_checkpoint(model, tmp_path)
+    refs = []
+    original = loading._shared_mps_host_view
+
+    def observe(*args):
+        pair = original(*args)
+        refs.extend(weakref.ref(t) for t in pair)
+        return pair
+
+    def fail_read(fd, offset, dest):
+        refs.append(weakref.ref(dest))
+        raise OSError("worker read failed")
+
+    monkeypatch.setattr(loading, "_shared_mps_host_view", observe)
+    monkeypatch.setattr(loading, "read_into", fail_read)
+    with pytest.raises(OSError, match="worker read failed") as retained:
+        loading.load_weights(model, tmp_path / "model.safetensors", torch.device("mps"), dtype)
+    gc.collect()
+    assert retained.traceback and refs and all(ref() is None for ref in refs)
+
+
+def test_legacy_encoding_assignment_preserves_shared_cache(tmp_path, monkeypatch):
+    pipe = _pipeline(tmp_path, monkeypatch)
+    other = IrisPipeline(tmp_path, device="cpu", text_cache=pipe.text_cache)
+    old = pipe.encode(["first"])[0]
+    other._encodings = {"next": old}
+    pipe._encodings = other._encodings
+    assert list(pipe._encodings) == ["next"]
+    assert pipe.encode(["next"])[0].serial > old.serial
+    assert FakeEncoder.batches == [["first"]]
+
+
 def test_model_switch_reuses_only_compatible_text_state(tmp_path, monkeypatch):
     original = _pipeline(tmp_path, monkeypatch)
     original.encode(["a", "b"])
@@ -342,6 +379,37 @@ def test_short_prompt_avoids_vector_sdpa(k):
     torch.testing.assert_close(actual, reference, atol=1e-5, rtol=1e-4)
 
 
+@pytest.mark.parametrize("batch,patches", [(1, 1), (1, 1023), (1, 1024), (1, 1025), (4, 257)])
+def test_arena_simultaneously_live_ranges_are_disjoint(batch, patches):
+    model = IrisDiT(replace(RELEASED_TOPOLOGY, dual_depth=2)).eval()
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear):
+            module.bfloat16()
+    engine = MetalIris(model, attention_dtype=torch.float32)
+    plan = engine._plan_workspace(batch, model.cfg.text_len, patches)
+    assert plan.ranges["scratch"][3][0] == min(batch * patches, engine.PIXEL_TILE_PATCHES)
+    assert plan.size == max(end for _, end, _, _ in plan.ranges.values())
+    assert all(start % 256 == 0 for start, *_ in plan.ranges.values())
+
+    def disjoint(*names):
+        intervals = sorted((plan.ranges[name][:2], name) for name in names)
+        for ((_, end), name), ((other, _), next_name) in zip(intervals, intervals[1:], strict=False):
+            assert end <= other, (name, next_name)
+
+    trunk = ("tokens", "mods_x0", "mods_x1", "mods_y0", "mods_y1")
+    dual = (*trunk, "hx", "hy", "hx2", "hy2")
+    disjoint(*dual, "dual_q", "dual_k", "dual_v", "gate_x", "gate_y")
+    disjoint(*dual, "hidden")
+    disjoint(*trunk, "hx2", "hy2", "h")
+    single = (*trunk, "h", "projection")
+    disjoint(*single, "k", "v", "gate", "q_attn", "k_attn", *(["active"] if batch > 1 else []))
+    disjoint(*single, "hidden")
+    pixel = ("scratch", "pixels", "normed")
+    disjoint(*pixel, "compressed", "qkv", "pixel_q", "pixel_k")
+    disjoint(*pixel, "merged", "qkv", "pixel_q", "pixel_k")
+    disjoint(*pixel, "merged", "branch")
+
+
 @requires_mps
 @pytest.mark.parametrize(
     "dtype,batch,shared,attention",
@@ -351,6 +419,7 @@ def test_short_prompt_avoids_vector_sdpa(k):
         (torch.float16, 2, False, None),
         (torch.float16, 2, True, None),
         (torch.float16, 2, True, torch.float32),
+        (torch.bfloat16, 4, False, torch.float16),
     ],
 )
 @torch.no_grad()
@@ -358,12 +427,23 @@ def test_arena_matches_unpooled_and_releases_storage(tmp_path, dtype, batch, sha
     gc.collect()
     torch.mps.empty_cache()
     initial = torch.mps.current_allocated_memory()
-    _checkpoint(tmp_path)
+    if batch == 4:
+        cfg = replace(RELEASED_TOPOLOGY, dual_depth=2, depth=4)
+        torch.manual_seed(67)
+        dit = IrisDiT(cfg).eval()
+        for param in dit.parameters():
+            param.add_(torch.randn_like(param) * 0.05)
+        save_config(replace(_save_checkpoint(dit, tmp_path), model=cfg), tmp_path / "config.yaml")
+        del dit
+    else:
+        _checkpoint(tmp_path)
     pipe = IrisPipeline(tmp_path)
     model = loading.load_dit(tmp_path, pipe.cfg, pipe.device, dtype)
     engine = pipe._engine = MetalIris(model, attention)
     x, t, states, mask = _inputs(batch, size=28, seed=42)
     x, t = x[..., :20].contiguous().to("mps"), t.to("mps")
+    if batch == 4:
+        t = torch.linspace(125, 850, batch, device="mps")
     if shared:
         x, t = x[:1].expand_as(x), t[:1].expand_as(t)
     tokens = engine.encode_text(states, mask)

@@ -7,6 +7,7 @@ import os
 import struct
 import sys
 import threading
+import traceback
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -224,6 +225,15 @@ def _direct_reader(fd: int):
     return read_direct
 
 
+def _worker_result(future):
+    try:
+        return future.result()
+    except BaseException as exc:
+        # A retained traceback includes the reader's destination, host alias and staging views.
+        traceback.clear_frames(exc.__traceback__)
+        raise
+
+
 def load_weights(
     model: nn.Module,
     path: str | Path,
@@ -305,7 +315,7 @@ def load_weights(
                             staged += fallback_size
                         index += 1
                     mps_dst, cpu_alias, future, size = pending.popleft()
-                    result = future.result()
+                    result = _worker_result(future)
                     state[key] = mps_dst if mps_dst is not None else result.to(device)
                     staged -= size
                     mps_dst = cpu_alias = future = result = None
@@ -345,12 +355,13 @@ def load_weights(
                         staged += size
                         index += 1
                     future, size = pending.popleft()
-                    state[key] = future.result().to(device)
+                    state[key] = _worker_result(future).to(device)
                     staged -= size
                     del future
                 if raise_if_cancelled is not None:
                     raise_if_cancelled()
             except BaseException:
+                future = None
                 # A retained cancellation traceback must not pin a partial model.
                 state.clear()
                 raise

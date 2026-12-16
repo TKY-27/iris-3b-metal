@@ -3,9 +3,9 @@
 Modes: ``prepare`` saves the prompt's encoder states and noise; ``fp32`` is the
 upstream forward without autocast (the oracle); ``reference`` and
 ``upstream-bf16`` are the official BF16 autocast recipe with FP32 and BF16
-linear storage; ``metal-fp16`` is the rejected Turbo candidate (``MetalIris``, as
-Original uses) and ``metal-bf16`` its BF16-trunk variant. Production Turbo
-uses the upstream BF16 recipe. Every mode after
+linear storage respectively. The unified ``MetalIris`` engine runs production
+Turbo with ``metal-bf16``. The ``metal-fp16`` mode is the rejected FP16-trunk
+candidate. Every mode after
 ``prepare`` records its velocities and reports its distance from the saved
 ``reference`` and ``fp32`` results, including whether they are bitwise equal.
 Run each mode in its own process to keep one model resident. Existing

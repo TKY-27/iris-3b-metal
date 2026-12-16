@@ -1846,6 +1846,7 @@ def _require(condition: bool, message: str) -> None:
 def _require_fp32(**tensors: torch.Tensor) -> None:
     for name, tensor in tensors.items():
         _require(tensor.dtype == torch.float32 and tensor.is_contiguous(), f"{name} must be contiguous FP32")
+        _require(tensor.storage_offset() % 4 == 0, f"{name} must be 4-aligned")
 
 
 def _largest_divisor_le(n: int, limit: int) -> int:
@@ -1997,7 +1998,7 @@ def qk_norm_rope_nhd(
         "qk_norm_rope_nhd rotary table or output does not cover the written rows",
     )
     _require(weight.numel() == HEAD_DIM, f"qk_norm_rope_nhd gain must have {HEAD_DIM} entries")
-    if x.device.type != "mps":
+    if x.device.type != "mps" or not batch or not tokens:
         cols = x[..., col_offset : col_offset + heads * HEAD_DIM]
         c_rows = slice(cis_offset, cis_offset + tokens)
         d_rows = slice(offset, offset + tokens)
@@ -2117,8 +2118,11 @@ def qk_norm_rope_pair(
         q_weight.numel() == HEAD_DIM and k_weight.numel() == HEAD_DIM,
         f"qk_norm_rope_pair gains must have {HEAD_DIM} entries",
     )
+    _require(not _buffers_overlap(q_out, k_out), "q_out and k_out must not overlap")
     if x.device.type != "mps" or not (
-        x.is_contiguous()
+        batch > 0
+        and tokens > 0
+        and x.is_contiguous()
         and q_out.is_contiguous()
         and k_out.is_contiguous()
         and q_col_offset % 4 == 0
@@ -2130,7 +2134,6 @@ def qk_norm_rope_pair(
         and x.numel() < 2**31
         and q_out.numel() < 2**31
         and k_out.numel() < 2**31
-        and not _buffers_overlap(q_out, k_out)
     ):
         qk_norm_rope_nhd(
             x,
@@ -2517,7 +2520,28 @@ def swiglu_up_nax(
         )
         return out_buf
 
-    res = silu_mul_(F.linear(x, w1, b1), F.linear(x, w3, b3))
+    if (
+        out is not None
+        and not torch.is_grad_enabled()
+        and m_rows > 0
+        and n_out > 0
+        and out.shape == out_shape
+        and out.device == x.device
+        and out.dtype == x.dtype
+        and out.is_contiguous()
+        and not any(_buffers_overlap(out, t) for t in (x, w1, w3, b1, b3) if t is not None)
+    ):
+        x_2d = x.reshape(m_rows, k_in)
+        out_2d = out.view(m_rows, n_out)
+        if b1 is None:
+            torch.mm(x_2d, w1.t(), out=out_2d)
+        else:
+            torch.addmm(b1, x_2d, w1.t(), out=out_2d)
+        res = silu_mul_(out, F.linear(x, w3, b3))
+        if res is out:
+            return out
+    else:
+        res = silu_mul_(F.linear(x, w1, b1), F.linear(x, w3, b3))
     if out is not None:
         _require(out.shape == out_shape and out.dtype == res.dtype, "swiglu_up_nax out mismatch")
         out.copy_(res)
@@ -2555,7 +2579,7 @@ def gated_attn_transpose_(
         or head_dim % 4 != 0
         or token_offset < 0
         or token_offset + n_out > n_attn
-        or gate_logits.numel() >= 2**31
+        or not 0 < gate_logits.numel() < 2**31
         or attn_out.numel() >= 2**31
     ):
         return None
@@ -2638,7 +2662,6 @@ def flash_attn_gqa_gated(
         batch == k_batch and head_dim == k_dim and h_kv > 0 and h_q > 0 and h_q % h_kv == 0,
         "flash_attn_gqa_gated Q/K shape or GQA head ratio mismatch",
     )
-    _require(n_q > 0 and n_kv > 0, "flash_attn_gqa_gated requires non-empty sequence lengths")
 
     dual_mode = gate_y is not None or gate_x is not None
     if dual_mode:
@@ -2689,6 +2712,11 @@ def flash_attn_gqa_gated(
     is_pit_mha = (h_q, h_kv) == (10, 10) and epilogue_mode in (0, 1)
     can_nax = (
         not torch.is_grad_enabled()
+        and batch > 0
+        and n_q > 0
+        and n_kv > 0
+        and math.isfinite(attn_scale)
+        and attn_scale > 0.0
         and q_nhd.device.type == "mps"
         and k_nhd.device == q_nhd.device
         and v.device == q_nhd.device
@@ -2726,8 +2754,8 @@ def flash_attn_gqa_gated(
                 and gate_x.is_contiguous()
                 and gate_y.storage_offset() % 4 == 0
                 and gate_x.storage_offset() % 4 == 0
-                and gate_y.numel() < 2**31
-                and gate_x.numel() < 2**31
+                and 0 < gate_y.numel() < 2**31
+                and 0 < gate_x.numel() < 2**31
                 and not _buffers_overlap(gate_y, gate_x)
                 and not _buffers_overlap(gate_y, q_nhd)
                 and not _buffers_overlap(gate_y, k_nhd)
@@ -2761,7 +2789,7 @@ def flash_attn_gqa_gated(
         ):
             v_mult = 3
         elif v_in.dtype != q_nhd.dtype or v_strides is None or v_strides[0] != base_v_stride:
-            v_in = v_in.to(dtype=q_nhd.dtype, memory_format=torch.contiguous_format)
+            v_in = v_in.to(dtype=q_nhd.dtype).contiguous()
             v_mult = 1
         elif batch > 1 and v_strides[1] != n_kv * base_v_stride:
             v_in = v_in.contiguous()
@@ -2854,6 +2882,9 @@ def flash_attn_gqa_gated(
             )
             gate_x.copy_(merged_x * torch.sigmoid(gate_x))
         return gate_y, gate_x
+    if out is not None and out.is_contiguous():
+        out.view(batch, n_q, h_q, head_dim).copy_(sdpa_out.transpose(1, 2))
+        return out
     merged = sdpa_out.transpose(1, 2).contiguous().reshape(batch, n_q, h_q * head_dim).to(target_dtype)
     if out is not None:
         out.copy_(merged)
@@ -3204,6 +3235,10 @@ def pixel_embed_norm(
             normed_out.copy_(normed)
             normed = normed_out
         return pixels, normed
+    _require(
+        0 < x.numel() < 2**31 and batch * height * width * PIXEL_WIDTH < 2**31,
+        "pixel_embed_norm needs nonempty tensors with 32-bit element indexing",
+    )
     _require_fp32(norm_weight=norm_weight)
     _require(norm_weight.numel() == PIXEL_WIDTH, "pixel_embed_norm gain width mismatch")
     if pixels_out is not None:
@@ -3212,6 +3247,7 @@ def pixel_embed_norm(
             and pixels_out.dtype == torch.bfloat16
             and pixels_out.device == x.device
             and pixels_out.is_contiguous()
+            and pixels_out.storage_offset() % 4 == 0
             and not _buffers_overlap(pixels_out, x),
             "pixel_embed_norm pixels_out must be a distinct contiguous BF16 buffer",
         )
@@ -3224,6 +3260,7 @@ def pixel_embed_norm(
             and normed_out.dtype == torch.bfloat16
             and normed_out.device == x.device
             and normed_out.is_contiguous()
+            and normed_out.storage_offset() % 4 == 0
             and not _buffers_overlap(normed_out, x)
             and not _buffers_overlap(normed_out, pixels),
             "pixel_embed_norm normed_out must be a distinct contiguous BF16 buffer",
@@ -3312,6 +3349,8 @@ def pixel_mlp_(
     When ``out`` is given, writes the next block's normed input into it (accepting
     non-overlapping slices of a shared workspace storage slab while rejecting overlaps).
     """
+    if out is not None and _buffers_overlap(out, mods):
+        raise ValueError("pixel_mlp_ out and mods must not overlap")
     eff_next_eps = eps if next_eps is None else next_eps
     shared_branch = (
         branch.shape[1:] == pixels.shape[1:]
@@ -3340,10 +3379,11 @@ def pixel_mlp_(
         and fc2.bias.shape == (PIXEL_WIDTH,),
         "pixel_mlp_ needs the released pixel-stage widths",
     )
+    _require(0 < mods.numel() < 2**31, "pixel_mlp_ needs nonempty tensors with 32-bit element indexing")
     tensors = (pixels, branch, mods, fc1.weight, fc1.bias, fc2.weight, fc2.bias)
     _require(
-        all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in tensors),
-        "pixel_mlp_ needs contiguous BF16 activations and MLP parameters",
+        all(t.dtype == torch.bfloat16 and t.is_contiguous() and t.storage_offset() % 4 == 0 for t in tensors),
+        "pixel_mlp_ needs contiguous 4-aligned BF16 activations and MLP parameters",
     )
     _require_fp32(norm_weight=norm_weight, next_norm_weight=next_norm_weight)
     _require(
@@ -3356,6 +3396,7 @@ def pixel_mlp_(
             and out.dtype == torch.bfloat16
             and out.device == pixels.device
             and out.is_contiguous()
+            and out.storage_offset() % 4 == 0
             and not _buffers_overlap(out, pixels)
             and not _buffers_overlap(out, branch),
             "pixel_mlp_ out must be a distinct contiguous BF16 buffer matching pixels",
@@ -3502,8 +3543,8 @@ def pixel_mlp_final(
     if head_linear.bias is not None:
         tensors.append(head_linear.bias)
     _require(
-        all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in tensors),
-        "pixel_mlp_final needs contiguous BF16 activations and MLP/head parameters",
+        all(t.dtype == torch.bfloat16 and t.is_contiguous() and t.storage_offset() % 4 == 0 for t in tensors),
+        "pixel_mlp_final needs contiguous 4-aligned BF16 activations and MLP/head parameters",
     )
     _require_fp32(norm_weight=norm_weight, final_norm_weight=final_norm_weight)
     _require(
@@ -3513,7 +3554,7 @@ def pixel_mlp_final(
     n_pixels = pixels.numel() // PIXEL_WIDTH
     branch_pixels = branch.numel() // PIXEL_WIDTH
     _require(
-        n_pixels < 2**31 and batch * out_channels * height * width < 2**31,
+        n_pixels < 2**28 and batch * out_channels * height * width < 2**31,
         "pixel_mlp_final exceeds 32-bit element indexing",
     )
     out_image = (

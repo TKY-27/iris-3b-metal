@@ -49,10 +49,41 @@ curl -fsS "$base/jobs/$id/image" -o fox.png
 - To wait for a change, request `/v1/jobs/<id>?after=<revision>&wait=5` with the last
   reported revision. Health reports the maximum wait in seconds and generation `constraints`.
 - Cancel a pending or running job with `curl -fsS -X DELETE "$base/jobs/$id"`.
-- Submit a photo with `curl -fsS "$base/depth" --data-binary @photo.jpg` or use
-  `/upscale`. Both return a job ID. Brighter depth pixels indicate nearer objects.
 - HTTP 429 means the queue or intake is busy. Retry later. HTTP 409 on an image request
   means no result is available.
 
 For local exports, see `iris-metal serve --help` for `--checkpoint`, `--turbo-checkpoint`
 and `--weights`. Text generation also needs the Qwen files cached before offline use.
+
+### Depth and upscaling
+
+Send the image file as the request body. Both endpoints return HTTP 202 with a job ID.
+
+```sh
+curl -fsS "$base/depth?max_side=1024" --data-binary @photo.jpg
+curl -fsS "$base/upscale?budget=1&color_fix=1" --data-binary @photo.jpg
+```
+
+- `POST /v1/depth?max_side=1024` limits the longest side for depth processing
+  (16–2048 pixels, default 1024). Brighter pixels in the 16-bit PNG are nearer.
+- `POST /v1/upscale?budget=1&color_fix=1` downsizes large inputs before 4× restoration
+  and corrects colors against the source. Both flags default to `1` and accept `0`, `1`,
+  `false` or `true`. With `budget=0`, inputs are limited to 524,288 pixels.
+
+### Model and server lifetime
+
+`GET /v1/health` reports `supports_unload` and `idle_unload_seconds`. If
+`supports_unload` is true, send `POST /v1/unload` with an empty body or `{}`.
+
+```sh
+curl -fsS -X POST "$base/unload"
+```
+
+An idle server releases the resident network and returns HTTP 200 with
+`{"resident": null, "loaded_model": null}`. A queued or running job yields HTTP 409.
+The next request loads the model again. Cached CPU prompt encodings survive unloading.
+
+Use `iris-metal serve --idle-unload SECONDS --parent-pid PID` to release the model after
+an idle interval and shut down the server when the specified process exits. Both options
+are independent. An idle interval of `0` disables automatic unloading (the default).
+`--parent-pid` defaults to `IRIS_PARENT_PID` when set.
