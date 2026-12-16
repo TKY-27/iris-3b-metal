@@ -1,7 +1,12 @@
+import threading
+import weakref
+
 import pytest
 import torch
+from safetensors.torch import save_file
 
-from iris_metal import cache
+from iris_metal import cache, loading
+from test_metal_engine import _randomized_model, requires_mps
 from test_metal_pipeline import _pipeline
 
 
@@ -247,3 +252,80 @@ def test_task_exports_resolve_from_a_complete_immutable_cache(tmp_path, monkeypa
     assert resolve_task("org/repo", "restoration", "a" * 40) == tmp_path / "hub/upscaler"
     assert [k["allow_patterns"] for k in downloads] == [["upscaler/*"], ["upscaler/*"]]
     assert resolve_task(str(tmp_path / "snapshot"), "restoration", None) == folder  # local export
+
+
+@requires_mps
+def test_mixed_weights_reach_mps_in_final_precision_and_match_device_casts(tmp_path, monkeypatch):
+    source = _randomized_model()
+    weights = source.state_dict()
+    path = tmp_path / "model.safetensors"
+    save_file({name: t.contiguous() for name, t in weights.items()}, path)
+    target = source.to_empty(device="meta")
+    device = torch.device("mps")
+    uploads = []
+    original = torch.Tensor.to
+
+    def track(tensor, *args, **kwargs):
+        if args and args[0] == device and tensor.device.type == "cpu":
+            uploads.append(tensor.nbytes)
+        return original(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "to", track)
+        loading.load_weights(target, path, device)
+    loaded = target.state_dict()
+    assert loaded["blocks.1.q_proj.weight"].dtype == torch.float16
+    assert loaded["pixel_blocks.0.adaln.weight"].dtype == torch.bfloat16
+    assert loaded["y_embedder.layer_blocks.0.norm1.weight"].dtype == torch.float32
+    assert sum(uploads) == sum(t.nbytes for t in loaded.values())
+    for key, tensor in loaded.items():
+        expected = weights[key].to(device).to(tensor.dtype).cpu()
+        assert tensor.cpu().contiguous().view(torch.uint8).equal(expected.contiguous().view(torch.uint8)), key
+
+
+@requires_mps
+def test_cancelled_load_bounds_cpu_staging_and_joins_workers(tmp_path, monkeypatch):
+    from iris_metal.server import Cancelled
+
+    model = torch.nn.Sequential(*(torch.nn.Linear(16, 16, bias=False) for _ in range(20)))
+    path = tmp_path / "model.safetensors"
+    save_file(model.state_dict(), path)
+    model.to_empty(device="meta")
+    device = torch.device("mps")
+    caller = threading.current_thread()
+    workers = set()
+    lock = threading.Lock()
+    uploads = []
+    converted = 0
+    peak = 0
+    original = torch.Tensor.to
+    # Limit the window to two converted weights, smaller than the tensor-count cap.
+    budget = 2 * 16 * 16 * 2
+    monkeypatch.setattr(loading, "_STAGING_BYTES", budget)
+
+    def track(tensor, *args, **kwargs):
+        nonlocal converted, peak
+        result = original(tensor, *args, **kwargs)
+        with lock:
+            if result.device.type == "cpu" and result.dtype == torch.float16:
+                workers.add(threading.current_thread())
+                converted += result.nbytes
+                peak = max(peak, converted)
+            elif result.device.type == "mps":
+                assert threading.current_thread() is caller
+                uploads.append(weakref.ref(result))
+                converted -= tensor.nbytes
+        return result
+
+    def cancel():
+        assert threading.current_thread() is caller
+        if len(uploads) == 4:
+            raise Cancelled
+
+    monkeypatch.setattr(torch.Tensor, "to", track)
+    with pytest.raises(Cancelled) as error:
+        loading.load_weights(model, path, device, raise_if_cancelled=cancel)
+    assert len(uploads) == 4 and 0 < peak <= budget
+    assert error.traceback and all(ref() is None for ref in uploads)
+    assert workers and all(not thread.is_alive() for thread in workers)
+    assert all(p.is_meta for p in model.parameters())

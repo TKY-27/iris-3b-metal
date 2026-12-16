@@ -169,6 +169,16 @@ def test_invalid_content_length_is_rejected(server):
         assert raw(base, "POST", "/v1/images", {"Host": host, "Content-Length": length})[0] == 400
 
 
+def test_png_round_trip_preserves_pixels_and_iris_metadata():
+    from iris_metal.server import png
+
+    image = Image.frombytes("RGB", (16, 16), bytes(range(256)) * 3)
+    image.info["iris"] = '{"model":"turbo","seed":42}'
+    with Image.open(io.BytesIO(png(image))) as decoded:
+        assert decoded.tobytes() == image.tobytes()
+        assert decoded.info["iris"] == image.info["iris"]
+
+
 def test_generate_poll_and_fetch_png(server):
     _, base = server
     status, body = request(

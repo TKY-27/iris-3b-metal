@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -153,10 +154,23 @@ def test_streaming_error_waits_and_releases_shard_storage(tmp_path, tokenizer_di
     ],
 )
 def test_streaming_encoder_stops_between_layers_and_stays_exact(tmp_path, tokenizer_dir, device):
-    _tiny_text_model(tmp_path, tokenizer_dir)
+    model = _tiny_text_model(tmp_path, tokenizer_dir)
     cfg = TextEncoderConfig(pretrained=str(tmp_path), dim=64, max_length=24, hidden_layers=[1, 3, 4])
     encoder = StreamingQwen3VLEncoder(cfg, torch.device(device))
-    expected = encoder.encode(["a fox", ""])
+    texts = ["a fox fox fox", ""]
+    expected = encoder.encode(texts)
+    # Convert only checkpoint weights. The decoder generates RoPE frequencies
+    # in FP32, and rounding those buffers changes the reference.
+    model.load_state_dict({k: v.bfloat16() for k, v in model.state_dict().items()}, assign=True)
+    model.to(device)
+    for row, seq in enumerate(encoder._token_ids(texts)):
+        ids = torch.tensor([seq], device=device)
+        with torch.no_grad():
+            hidden = model(input_ids=ids, use_cache=False, output_hidden_states=True).hidden_states
+        for i, layer in enumerate(cfg.hidden_layers):
+            reference = hidden[layer][0, len(encoder._prefix) :].cpu()
+            actual = expected.embeddings[row, : len(reference), i]
+            assert actual.view(torch.int16).equal(reference.view(torch.int16))
     reads = []
 
     def stop_at_third_layer():
@@ -165,9 +179,9 @@ def test_streaming_encoder_stops_between_layers_and_stays_exact(tmp_path, tokeni
             raise RuntimeError("cancelled")
 
     with pytest.raises(RuntimeError, match="cancelled"):
-        encoder.encode(["a fox", ""], raise_if_cancelled=stop_at_third_layer)
-    assert len(reads) == 3 and not encoder._sources and not encoder._readers
-    actual = encoder.encode(["a fox", ""], raise_if_cancelled=lambda: None)
+        encoder.encode(texts, raise_if_cancelled=stop_at_third_layer)
+    assert len(reads) == 3 and not encoder._buffers and not encoder._sources and not encoder._readers
+    actual = encoder.encode(texts, raise_if_cancelled=lambda: None)
     assert actual.embeddings.view(torch.int16).equal(expected.embeddings.view(torch.int16))
     assert actual.mask.equal(expected.mask)
 
@@ -183,7 +197,24 @@ def test_streaming_encoder_reuses_mps_layer_buffers_and_clears_after_encode(
     cfg = TextEncoderConfig(pretrained=str(tmp_path), dim=64, max_length=24, hidden_layers=[1, 3, 4])
     encoder = StreamingQwen3VLEncoder(cfg, torch.device("mps"))
     seen_ptrs = []
+    readers = set()
+    events = []
+    original_event = torch.mps.Event
+    original_reader = encoder._reader
     original = encoder._layer
+
+    def event():
+        events.append(original_event())
+        return events[-1]
+
+    def reader(name):
+        if name.startswith("layers.") and threading.current_thread() is not main_thread:
+            readers.add(threading.current_thread())
+        return original_reader(name)
+
+    main_thread = threading.current_thread()
+    monkeypatch.setattr(torch.mps, "Event", event)
+    monkeypatch.setattr(encoder, "_reader", reader)
 
     def track(h, cos, sin, w):
         seen_ptrs.append(w["q_proj"].data_ptr())
@@ -192,5 +223,7 @@ def test_streaming_encoder_reuses_mps_layer_buffers_and_clears_after_encode(
     monkeypatch.setattr(encoder, "_layer", track)
     encoder.encode(["a fox"])
     assert len(seen_ptrs) == 4
-    assert len(set(seen_ptrs)) == 1  # one reusable MPS buffer across all layers
+    assert len(set(seen_ptrs)) == len(events) == 2
+    assert seen_ptrs[:2] == seen_ptrs[2:]
+    assert len(readers) == 1 and not next(iter(readers)).is_alive()
     assert not encoder._buffers and not encoder._sources and not encoder._readers

@@ -62,6 +62,11 @@ def _low(image: torch.Tensor) -> torch.Tensor:
 
 def wavelet_color_fix(content: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     """``content``'s detail on ``reference``'s colour; both the same size."""
+    if torch.is_inference_mode_enabled() and content.dtype == reference.dtype == torch.float32:
+        # The detail bands telescope to content - low(content). Replicate
+        # padding and blur are linear, so one pyramid suffices at inference.
+        return content - _low(content - reference)
+    # Preserve the original summation order for gradients and lower precision.
     return _high(content) + _low(reference)
 
 
