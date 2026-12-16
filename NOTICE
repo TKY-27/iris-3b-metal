@@ -25,12 +25,10 @@ groups, formatting and ignore rules have changed.
 
 Changes under src/iris3b/ include shape-aware retries in data/datasets.py,
 linter condition simplification in train/optim.py, the deterministic Turbo sampler from Speridlabs revision
-cee0c130a62a9c288ad8918f1f7cdf23cc228d69 and pre-clamp checks in sampling.py.
-Inference changes cover guidance in flow/solver.py, colour correction in
-downstream/restoration.py, conditioning and token reuse in models/dit.py and
-models/blocks/{mmdit,pit,single_stream}.py, and Metal attention, normalization,
-modulation, caching and memory management in nn/{attention,embeddings,mlp,
-modulation,norms}.py.
+cee0c130a62a9c288ad8918f1f7cdf23cc228d69 and pre-clamp checks in sampling.py,
+schedule/order validation and guidance buffer reuse in flow/solver.py, single-pyramid
+colour correction and tiling bounds/strip fusion in downstream/restoration.py, and
+bounded shape caches in models/dit.py and nn/embeddings.py.
 
 No model weights are included. At runtime the engine downloads the unmodified
 Iris-3B Original or Turbo checkpoint (https://huggingface.co/speridlabs/iris-3b) and

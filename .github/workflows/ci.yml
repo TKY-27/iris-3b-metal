@@ -38,7 +38,7 @@ jobs:
           - python: "3.11"
             suite: engine
             extras: dev
-            tests: tests/test_metal_*.py tests/test_compare_runs.py
+            tests: tests/test_metal_*.py tests/test_compare_runs.py tests/test_invariants_properties.py
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

@@ -91,10 +91,14 @@ def gaussian_window(tile: int, device: torch.device) -> torch.Tensor:
 
 def tiled(fn, x: torch.Tensor, tile: int, stride: int) -> torch.Tensor:
     """Apply ``fn`` to overlapping ``tile`` crops of [1, C, H, W] and fuse them."""
+    if tile < 1 or stride < 1 or stride > tile:
+        raise ValueError(f"tiled requires 1 <= stride <= tile, got tile={tile}, stride={stride}")
     height, width = x.shape[-2:]
     if height <= tile and width <= tile:
         return fn(x)
     window = gaussian_window(tile, x.device)
+    if height < tile or width < tile:
+        window = window[..., : min(tile, height), : min(tile, width)]
     out = torch.zeros_like(x)
     weight = torch.zeros_like(x[:, :1])
     for top in tile_positions(height, tile, stride):

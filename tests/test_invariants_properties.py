@@ -240,6 +240,11 @@ def test_shift_scales_the_noise_odds_and_every_grid_descends_to_exactly_zero(see
         assert shifted / (1 - shifted) == pytest.approx(a * plain / (1 - plain), rel=1e-9)
     sigma = torch.rand(64, generator=gen, dtype=torch.float64)
     close(shift_sigma(shift_sigma(sigma, a), b), shift_sigma(sigma, a * b), atol=1e-12)
+    for bad_steps, bad_shift in ((0, 1.0), (-1, 1.0), (4, 0.0), (4, -1.0), (4, math.nan)):
+        with pytest.raises(ValueError):
+            FlowDPMSolver.time_grid(bad_steps, bad_shift)
+    with pytest.raises(ValueError):
+        FlowDPMSolver(lambda x, t, y: x).sample(torch.zeros(1, 3, 4, 4), torch.zeros(1, 1, 1), order=0)
 
 
 @seeded(25)
@@ -493,7 +498,7 @@ def test_gaussian_fusion_is_a_partition_of_unity(seed):
     rng, gen = generators(seed)
     tile = rng.randint(2, 12)
     stride = rng.randint(1, tile)
-    low, high = rng.choice([(1, tile), (tile, 4 * tile)])
+    low, high = rng.choice([(1, tile), (tile, 4 * tile), (1, 4 * tile)])
     height, width = rng.randint(low, high), rng.randint(low, high)
     x = torch.randn(1, 3, height, width, generator=gen) * 10 ** rng.uniform(-2, 2)
     a, b, crops = rng.uniform(-2, 2), rng.uniform(-2, 2), []
@@ -508,7 +513,9 @@ def test_gaussian_fusion_is_a_partition_of_unity(seed):
         assert crops == [(height, width)]
     else:
         expected = len(tile_positions(height, tile, stride)) * len(tile_positions(width, tile, stride))
-        assert crops == [(tile, tile)] * expected
+        assert crops == [(min(tile, height), min(tile, width))] * expected
+    with pytest.raises(ValueError, match="1 <= stride <= tile"):
+        tiled(affine, x, tile, tile + 1)
     for size in (tile, 1024):
         window = gaussian_window(size, CPU)
         assert window.shape == (1, 1, size, size) and window.min().item() > 1.3e-11
@@ -1252,12 +1259,7 @@ def test_only_flat_shard_names_inside_the_snapshot_are_ever_used(shard, flat, tm
         assert all(path.parent == root and path.is_file() for path in encoder._weight_map.values())
 
 
-@pytest.mark.xfail(
-    raises=pytest.fail.Exception,
-    reason="latent: the CPU fallbacks in kernels.py skip the bounds the Metal path checks; "
-    "drop this marker once the checks precede the device branch",
-)
-@pytest.mark.parametrize("overrun", [{"col_offset": HEAD_DIM}, {"cis_offset": 2}], ids=str)
+@pytest.mark.parametrize("overrun", [{"col_offset": HEAD_DIM}, {"cis_offset": 2}, {"offset": 2}], ids=str)
 def test_out_of_range_kernel_offsets_are_rejected_on_every_device(overrun):
     """Offsets address raw GPU buffers, so the Metal path requires
     ``col_offset + heads * 128 <= width`` and ``cis_offset + tokens <= len(cis)``. The CPU

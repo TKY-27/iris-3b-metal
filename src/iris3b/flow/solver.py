@@ -90,6 +90,8 @@ class FlowDPMSolver:
 
     @staticmethod
     def time_grid(steps: int, shift: float) -> list[float]:
+        if steps < 1 or not (shift > 0 and math.isfinite(shift)):
+            raise ValueError(f"time_grid requires steps >= 1 and finite shift > 0, got {steps=}, {shift=}")
         sigma = 1.0 - torch.linspace(1.0, 0.001, steps + 1, dtype=torch.float64)
         shifted = shift_sigma(sigma, shift)
         return shifted.flip(0).tolist()  # descending, last value exactly 0
@@ -126,6 +128,8 @@ class FlowDPMSolver:
         shift: float = 1.0,
     ) -> torch.Tensor:
         """Integrate from noise ``z`` to a sample. Multistep, lower-order final."""
+        if order not in (1, 2):
+            raise ValueError(f"FlowDPMSolver supports order 1 or 2, got {order}")
         grid = self.time_grid(steps, shift)
         x = z
         self._cfg_text = None

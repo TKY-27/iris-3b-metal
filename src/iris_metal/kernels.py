@@ -888,31 +888,13 @@ def qk_norm_rope_nhd(
         out = x.view(batch, tokens, heads, HEAD_DIM)
     elif out is None:
         out = x.new_empty(batch, tokens, heads, HEAD_DIM, dtype=target_dtype)
-    if x.device.type != "mps":
-        cols = x[..., col_offset : col_offset + heads * HEAD_DIM]
-        c_rows = slice(cis_offset, cis_offset + tokens)
-        d_rows = slice(offset, offset + tokens)
-        rotated = qk_norm_rope_reference(cols, weight, cis[c_rows, :, 0], cis[c_rows, :, 1], eps, out.dtype)
-        out[:, d_rows] = rotated.transpose(1, 2)
-        return out
     _require(
-        col_offset + heads * HEAD_DIM <= width
-        and x.is_contiguous()
-        and col_offset % 2 == 0
-        and width % 2 == 0
-        and x.storage_offset() % 2 == 0
-        and x.numel() < 2**31,
-        "qk_norm_rope_nhd needs a contiguous [B, N, W] input holding the heads",
+        col_offset + heads * HEAD_DIM <= width,
+        "qk_norm_rope_nhd needs an input wide enough to hold the requested heads at col_offset",
     )
     _require(
-        out.dim() == 4
-        and out.shape[0] == batch
-        and out.shape[2] == heads
-        and out.shape[3] == HEAD_DIM
-        and out.is_contiguous()
-        and out.storage_offset() % 2 == 0
-        and out.numel() < 2**31,
-        f"qk_norm_rope_nhd output must be a contiguous [{batch}, N, {heads}, {HEAD_DIM}] tensor",
+        out.dim() == 4 and out.shape[0] == batch and out.shape[2] == heads and out.shape[3] == HEAD_DIM,
+        f"qk_norm_rope_nhd output must have shape [{batch}, N, {heads}, {HEAD_DIM}]",
     )
     _require(
         cis.dim() == 3
@@ -921,8 +903,27 @@ def qk_norm_rope_nhd(
         and offset + tokens <= out.shape[1],
         "qk_norm_rope_nhd rotary table or output does not cover the written rows",
     )
-    _require_fp32(weight=weight, cis=cis)
     _require(weight.numel() == HEAD_DIM, f"qk_norm_rope_nhd gain must have {HEAD_DIM} entries")
+    if x.device.type != "mps":
+        cols = x[..., col_offset : col_offset + heads * HEAD_DIM]
+        c_rows = slice(cis_offset, cis_offset + tokens)
+        d_rows = slice(offset, offset + tokens)
+        rotated = qk_norm_rope_reference(cols, weight, cis[c_rows, :, 0], cis[c_rows, :, 1], eps, out.dtype)
+        out[:, d_rows] = rotated.transpose(1, 2)
+        return out
+    _require(
+        x.is_contiguous()
+        and col_offset % 2 == 0
+        and width % 2 == 0
+        and x.storage_offset() % 2 == 0
+        and x.numel() < 2**31,
+        "qk_norm_rope_nhd needs a contiguous 2-aligned [B, N, W] input",
+    )
+    _require(
+        out.is_contiguous() and out.storage_offset() % 2 == 0 and out.numel() < 2**31,
+        "qk_norm_rope_nhd output must be contiguous and 2-aligned",
+    )
+    _require_fp32(weight=weight, cis=cis)
     name = f"qk_norm_rope_nhd_{_TYPE_NAMES[x.dtype]}_{_TYPE_NAMES[out.dtype]}"
     getattr(_library(), name)(
         x,
